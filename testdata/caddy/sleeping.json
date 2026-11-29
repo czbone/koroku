@@ -74,6 +74,10 @@
                       ]
                     }
                   },
+                  "load_balancing": {
+                    "try_duration": "10s",
+                    "try_interval": "250ms"
+                  },
                   "upstreams": [
                     {
                       "dial": "127.0.0.1:8080"
@@ -125,6 +129,10 @@
                         ]
                       }
                     }
+                  },
+                  "load_balancing": {
+                    "try_duration": "10s",
+                    "try_interval": "250ms"
                   },
                   "stream_close_delay": "5m",
                   "upstreams": [
@@ -220,6 +228,10 @@
                               ]
                             }
                           },
+                          "load_balancing": {
+                            "try_duration": "10s",
+                            "try_interval": "250ms"
+                          },
                           "upstreams": [
                             {
                               "dial": "127.0.0.1:8080"
@@ -290,6 +302,10 @@
                               }
                             }
                           },
+                          "load_balancing": {
+                            "try_duration": "10s",
+                            "try_interval": "250ms"
+                          },
                           "rewrite": {
                             "method": "GET",
                             "uri": "/auth/gate/check"
@@ -344,6 +360,10 @@
                                 ]
                               }
                             }
+                          },
+                          "load_balancing": {
+                            "try_duration": "10s",
+                            "try_interval": "250ms"
                           },
                           "stream_close_delay": "5m",
                           "upstreams": [

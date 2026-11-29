@@ -34,6 +34,7 @@
 | 507 | `disk_full`（`details.used_percent`、`details.limit_percent`） | ディスク使用率が上限超過でデプロイ拒否 |
 | 500 | `internal` | サーバー側の失敗（詳細はサーバーログ） |
 | 503 | `not_configured` | その機能に必要な設定（GitHub App、オブジェクトストレージなど）がない |
+| 503 | `draining` | `koroku` が更新のための再起動を待っていて、新しい処理（アプリの操作、コマンド、DB のコピーや復旧、リストア、手動のバックアップ）を始めない（ARCHITECTURE 10.10）。デプロイは断らずに積み、再起動のあとに動く |
 
 ## 権限
 

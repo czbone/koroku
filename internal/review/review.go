@@ -162,8 +162,9 @@ func (w *Watcher) startCopy(ctx context.Context, r store.ReviewApp) {
 	c, err := w.Copier.StartCopy(ctx, deploy.CopyRequest{
 		Source: parent, Target: app, Kind: store.CopySourceLive, SkipBackup: true,
 	})
-	if errors.Is(err, deploy.ErrBusy) {
-		// The parent or the review app is deploying or busy: next round.
+	if errors.Is(err, deploy.ErrBusy) || errors.Is(err, deploy.ErrDraining) {
+		// The parent or the review app is deploying or busy, or koroku
+		// drains for an update: next round.
 		return
 	}
 	if err != nil {

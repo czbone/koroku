@@ -202,7 +202,7 @@ func TestRunTaskRefusals(t *testing.T) {
 		h.deploy("blog", shaA)
 		app := h.reload("blog")
 		// A deployment that waits for the app lock stays queued.
-		release, err := h.engine.beginOp(context.Background(), app)
+		release, err := h.engine.beginOp(context.Background(), app, "test")
 		if err != nil {
 			t.Fatal(err)
 		}

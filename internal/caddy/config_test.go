@@ -1046,10 +1046,10 @@ func TestGateCookieStripping(t *testing.T) {
 	}
 }
 
-// Only the proxies to an app's own port hold requests while the app
-// restarts (ARCHITECTURE 8): the console, the gate check and the wake route
-// go to koroku, which answers or holds requests itself.
-func TestGenerateHoldsRequestsOnlyForApps(t *testing.T) {
+// The proxies to an app's own port hold requests for 30 s while the app
+// restarts, and every proxy to koroku (the console, the gate and the wake
+// route) for 10 s while koroku restarts (ARCHITECTURE 8).
+func TestGenerateHoldsRequests(t *testing.T) {
 	for name, in := range goldenInputs() {
 		t.Run(name, func(t *testing.T) {
 			out, err := Generate(in)
@@ -1087,8 +1087,11 @@ func TestGenerateHoldsRequestsOnlyForApps(t *testing.T) {
 							if !reflect.DeepEqual(lb, wantLB) {
 								t.Errorf("proxy to %s: load_balancing = %v, want %v", dial, lb, wantLB)
 							}
-						case hasLB:
-							t.Errorf("proxy to %s must not retry: load_balancing = %v", dial, lb)
+						default:
+							wantLB := map[string]any{"try_duration": "10s", "try_interval": "250ms"}
+							if !hasLB || !reflect.DeepEqual(lb, wantLB) {
+								t.Errorf("proxy to koroku at %s: load_balancing = %v, want %v", dial, lb, wantLB)
+							}
 						}
 					}
 					for _, e := range v {

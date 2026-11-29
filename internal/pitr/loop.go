@@ -3,18 +3,24 @@ package pitr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/tricknotes/koroku/internal/backup"
+	"github.com/tricknotes/koroku/internal/drain"
 	"github.com/tricknotes/koroku/internal/store"
 )
 
 // DeploymentSucceeded queues the preparation of an app after one of its
 // deployments succeeded (ARCHITECTURE 10.9). It returns at once.
+// The preparation follows the deployment even while koroku drains, and the
+// drain waits for it (ARCHITECTURE 10.10).
 func (s *Service) DeploymentSucceeded(appID int64) {
+	done := s.opts.Gate.Hold(fmt.Sprintf("app %d: point-in-time recovery setup", appID))
 	select {
-	case s.queue <- appID:
+	case s.queue <- preparation{appID: appID, done: done}:
 	default:
+		done()
 		s.opts.Logger.Warn("point-in-time recovery: too many preparations queued; this one waits for the next deployment", "app_id", appID)
 	}
 }
@@ -41,13 +47,14 @@ func (s *Service) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case id := <-s.queue:
-			app, err := s.opts.Store.GetAppByID(ctx, id)
+		case p := <-s.queue:
+			app, err := s.opts.Store.GetAppByID(ctx, p.appID)
 			if err == nil && app.PITRService != "" {
 				if err := s.Prepare(ctx, app); err != nil {
 					s.opts.Logger.Warn("point-in-time recovery could not be prepared", "app", app.Slug, "error", err)
 				}
 			}
+			p.done()
 			continue
 		case <-timer.C:
 		}
@@ -98,9 +105,13 @@ func (s *Service) archiveAll(ctx context.Context) (busy bool) {
 		return false
 	}
 	for _, app := range s.readyApps(ctx) {
-		err := s.Archive(ctx, app)
+		done, err := s.opts.Gate.Begin(app.Slug + ": WAL shipping")
+		if err == nil {
+			err = s.Archive(ctx, app)
+			done()
+		}
 		switch {
-		case errors.Is(err, backup.ErrBusy):
+		case errors.Is(err, backup.ErrBusy), errors.Is(err, drain.ErrDraining):
 			busy = true
 		case err != nil:
 			s.opts.Logger.Error("shipping WAL failed", "app", app.Slug, "error", err)
@@ -132,10 +143,14 @@ func (s *Service) takeBases(ctx context.Context) {
 			s.donePending(id)
 			continue
 		}
-		s.mu.Lock()
-		err = s.base(ctx, app)
-		s.mu.Unlock()
-		if errors.Is(err, backup.ErrBusy) {
+		done, err := s.opts.Gate.Begin(app.Slug + ": base backup")
+		if err == nil {
+			s.mu.Lock()
+			err = s.base(ctx, app)
+			s.mu.Unlock()
+			done()
+		}
+		if errors.Is(err, backup.ErrBusy) || errors.Is(err, drain.ErrDraining) {
 			continue
 		}
 		if err != nil {

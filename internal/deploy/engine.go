@@ -20,6 +20,7 @@ import (
 
 	"github.com/tricknotes/koroku/internal/clock"
 	"github.com/tricknotes/koroku/internal/compose"
+	"github.com/tricknotes/koroku/internal/drain"
 	"github.com/tricknotes/koroku/internal/github"
 	"github.com/tricknotes/koroku/internal/gitrepo"
 	"github.com/tricknotes/koroku/internal/runner"
@@ -123,6 +124,9 @@ type Options struct {
 	CopyMaxBytes int64
 	// TaskTimeout bounds one run of a one-off command (ARCHITECTURE 9.6).
 	TaskTimeout time.Duration
+	// Gate registers the long-running work, and refuses new work while
+	// koroku drains for an update (ARCHITECTURE 10.10). Nil admits all.
+	Gate *drain.Gate
 	// KeepTaskRuns is the number of runs (and their logs) kept per app.
 	KeepTaskRuns int
 }
@@ -539,8 +543,14 @@ func (e *Engine) Run(ctx context.Context) error {
 			return nil
 		}
 		d, err := e.opts.Store.NextQueuedDeployment(ctx)
+		var done func()
+		if err == nil {
+			// While koroku drains, a queued deployment waits for the
+			// restart (ARCHITECTURE 10.10).
+			done, err = e.opts.Gate.Begin(e.deploymentWork(ctx, d))
+		}
 		if err != nil {
-			if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+			if !errors.Is(err, store.ErrNotFound) && !errors.Is(err, drain.ErrDraining) && ctx.Err() == nil {
 				e.opts.Logger.Error("reading the deploy queue failed", "error", err)
 			}
 			select {
@@ -552,8 +562,21 @@ func (e *Engine) Run(ctx context.Context) error {
 			continue
 		}
 		e.process(ctx, d)
+		done()
 	}
 }
+
+// deploymentWork names a deployment in the list of work in progress.
+func (e *Engine) deploymentWork(ctx context.Context, d store.Deployment) string {
+	if app, err := e.opts.Store.GetAppByID(ctx, d.AppID); err == nil {
+		return fmt.Sprintf("%s: deployment #%d", app.Slug, d.ID)
+	}
+	return fmt.Sprintf("deployment #%d", d.ID)
+}
+
+// Notify wakes the worker, which looks at the queue again: after koroku
+// stops draining, for example.
+func (e *Engine) Notify() { e.notify() }
 
 func (e *Engine) process(ctx context.Context, d store.Deployment) {
 	logger := e.opts.Logger.With("deployment", d.ID)

@@ -348,6 +348,21 @@ check "--upgrade-runtime upgraded the held package ($newest_compose)" test "$(ve
 check "Docker and Caddy are held after the upgrade" all_runtime_held
 
 echo
+echo "######## run 8: a new koroku binary on a host where koroku runs ########"
+cp -p /usr/local/bin/koroku /usr/local/bin/.koroku-older
+printf '\n' >>/usr/local/bin/.koroku-older
+mv /usr/local/bin/.koroku-older /usr/local/bin/koroku
+: >"$CALLS"
+provision --skip-upgrade /src/koroku 2>&1 | tee /tmp/run8.log
+echo
+echo "######## checks after run 8 ########"
+check "koroku was drained before the restart" grep -q 'Nothing is running.' /tmp/run8.log
+check "koroku restarted with the new binary" called "systemctl restart koroku.service"
+sleep 2
+check "koroku answers after the restart" curl -sS -o /dev/null http://127.0.0.1:8080/api/system
+check "the new koroku takes new work (not drained)" not grep -q 'koroku could not be drained' /tmp/run8.log
+
+echo
 echo "######## refusals ########"
 check "refuses a file that is not a runnable binary" not provision /etc/hostname
 check "refuses to run without the binary argument" not provision

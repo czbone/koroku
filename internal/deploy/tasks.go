@@ -30,6 +30,15 @@ type TaskSpec struct {
 	DueAt     time.Time
 }
 
+// work names the run in the list of work in progress. The command itself
+// is left out: it may hold a secret.
+func (s TaskSpec) work() string {
+	if s.TaskName != "" {
+		return "task " + s.TaskName
+	}
+	return "command in " + s.Service
+}
+
 // UnknownServiceError is returned when the service to run a command in is
 // not part of the app's current release.
 type UnknownServiceError struct {
@@ -102,7 +111,7 @@ func (e *Engine) RunTask(ctx context.Context, app store.App, spec TaskSpec) (sto
 		return store.TaskRun{}, ErrNotDeployed
 	}
 	e.admit.Lock()
-	release, err := e.beginOp(ctx, app)
+	release, err := e.beginOp(ctx, app, spec.work())
 	e.admit.Unlock()
 	if err != nil {
 		return store.TaskRun{}, err

@@ -76,7 +76,7 @@ func (e *Engine) wakeTimeout() time.Duration {
 // stopped, not deployed, already asleep or no longer set to sleep is left
 // as it is.
 func (e *Engine) Sleep(ctx context.Context, app store.App) error {
-	release, err := e.beginOp(ctx, app)
+	release, err := e.beginOp(ctx, app, "sleep")
 	if err != nil {
 		return err
 	}
@@ -125,7 +125,13 @@ func (e *Engine) Wake(ctx context.Context, app store.App) error {
 	if !ok {
 		call = &wakeCall{done: make(chan struct{})}
 		e.wakes[app.ID] = call
-		go e.runWake(e.lifetime, app, call)
+		// Someone waits for the app: it wakes even while koroku drains,
+		// and the drain waits for it (ARCHITECTURE 10.10).
+		done := e.opts.Gate.Hold(app.Slug + ": wake")
+		go func() {
+			defer done()
+			e.runWake(e.lifetime, app, call)
+		}()
 	}
 	e.mu.Unlock()
 	select {

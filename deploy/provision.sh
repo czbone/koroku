@@ -851,6 +851,19 @@ start_koroku() {
   fi
   if systemctl is-active --quiet koroku.service; then
     if [[ $KOROKU_BINARY_CHANGED == 1 || $KOROKU_UNIT_CHANGED == 1 ]]; then
+      # The running koroku finishes its deployments, commands and backups
+      # first (ARCHITECTURE 10.10). A version without the control socket is
+      # restarted as it is.
+      if [[ -S $DATA_DIR/control.sock ]]; then
+        info "waiting for the work in progress to finish (Ctrl-C cancels)"
+        local status=0
+        /usr/local/bin/koroku drain -config "$CONFIG_FILE" || status=$?
+        if ((status == 130)); then
+          die "canceled while koroku was draining; it runs the previous binary until 'systemctl restart koroku'"
+        elif ((status != 0)); then
+          note "koroku could not be drained; it was restarted anyway, which interrupts the work in progress"
+        fi
+      fi
       systemctl restart koroku.service
       KOROKU_STATE='restarted with the new binary or unit'
     else

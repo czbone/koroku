@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/tricknotes/koroku/internal/clock"
+	"github.com/tricknotes/koroku/internal/drain"
 	"github.com/tricknotes/koroku/internal/runner"
 	"github.com/tricknotes/koroku/internal/secrets"
 )
@@ -232,6 +233,9 @@ type Options struct {
 
 	// Recorder is optional; without it runs are not recorded.
 	Recorder Recorder
+	// Gate registers the operations, and refuses those that would start on
+	// their own while koroku drains for an update. Nil admits all.
+	Gate *drain.Gate
 	// Apps lists the apps RunAll backs up.
 	Apps func(ctx context.Context) ([]App, error)
 	// System is optional; without it RunAll skips the system backup.
@@ -400,11 +404,28 @@ func (m *Manager) State() State {
 }
 
 // begin claims the repository for one exclusive operation. The returned
-// function releases it.
+// function releases it. While koroku drains for an update, an operation
+// that would start on its own (a scheduled run, a manual one, a restore)
+// fails with drain.ErrDraining; one that is a step of work already in
+// progress (a deployment, a database copy, point-in-time recovery, which
+// registered with the gate themselves) goes on (ARCHITECTURE 10.10).
 func (m *Manager) begin(op Operation, trigger Trigger) (release func(), err error) {
+	done := func() {}
+	switch trigger {
+	case TriggerPreDeploy, TriggerPreCopy, TriggerPITR:
+	default:
+		what := "backup " + string(op)
+		if trigger != "" {
+			what += " (" + string(trigger) + ")"
+		}
+		if done, err = m.opts.Gate.Begin(what); err != nil {
+			return nil, err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.state.Busy {
+		done()
 		return nil, &BusyError{State: m.state}
 	}
 	m.state = State{Busy: true, Operation: op, Trigger: trigger, StartedAt: m.opts.Clock.Now()}
@@ -412,6 +433,7 @@ func (m *Manager) begin(op Operation, trigger Trigger) (release func(), err erro
 		m.mu.Lock()
 		m.state = State{}
 		m.mu.Unlock()
+		done()
 	}, nil
 }
 

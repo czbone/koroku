@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/tricknotes/koroku/internal/clock"
+	"github.com/tricknotes/koroku/internal/drain"
 )
 
 // NextRun returns the first instant strictly after now at which a wall clock
@@ -156,6 +157,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				trash:  true,
 			})
 			switch {
+			case errors.Is(err, drain.ErrDraining):
+				// Keep next as it is: the run starts if the drain is canceled,
+				// and is skipped like any run while koroku is down if koroku
+				// restarts (ARCHITECTURE 10.10).
 			case errors.Is(err, ErrBusy):
 				// Keep next as it is: try again at the next poll.
 				log.Info("scheduled backup waits: another backup operation is in progress")
@@ -203,7 +208,7 @@ func (s *Scheduler) runDumps(ctx context.Context, pending []time.Time, log *slog
 		dumpOnly: true,
 	})
 	switch {
-	case errors.Is(err, ErrBusy):
+	case errors.Is(err, ErrBusy), errors.Is(err, drain.ErrDraining):
 		return pending
 	case err != nil:
 		log.Error("interval dumps could not start", "error", err)

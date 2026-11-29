@@ -35,7 +35,7 @@ func (e *Engine) StartRestore(ctx context.Context, app store.App, snapshotID str
 	case e.opts.CopyBackups == nil:
 		return store.DBCopy{}, ErrBackupsNotConfigured
 	}
-	release, err := e.beginOp(ctx, app)
+	release, err := e.beginOp(ctx, app, "restore from a dump")
 	if err != nil {
 		return store.DBCopy{}, err
 	}

@@ -53,6 +53,7 @@ func TestStartDBRestoreRefusals(t *testing.T) {
 		deploy.ErrRestoreNeedsDumpHook: "dump_hook_missing",
 		deploy.ErrNoLoadHook:           "target_load_hook_missing",
 		deploy.ErrBusy:                 "busy",
+		deploy.ErrDraining:             "draining",
 	} {
 		copier.err = err
 		rec := request(t, h, http.MethodPost, "/api/apps/blog-staging/db-restores", `{"snapshot_id":"4bba301e5d2c7a90"}`)

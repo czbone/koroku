@@ -71,6 +71,8 @@ const MESSAGES: Record<string, string> = {
   env_var_not_found:
     'この環境変数は見つかりません。ほかの画面で変更されたかもしれません。再読み込みしてください。',
   busy: 'ほかの処理が実行中です。しばらくしてからやり直してください。',
+  draining:
+    'koroku の更新のため、新しい処理を止めています。更新が終わってからやり直してください。',
   not_deployed: 'まだ一度もデプロイされていません。先にデプロイしてください。',
   validation_failed: '入力内容に誤りがあります。',
   policy_violation:
