@@ -9,8 +9,10 @@ overrides:
   "minimatch@>=7.0.0 <11.0.1": "^11.0.1"
   # GHSA-3g3m-2fjr-6pw4
   "glob@>=10.0.0 <=14.0.1": "^14.0.2"
-  # Not fixable: babel-plugin-module-resolver (latest: 5.0.3) needs glob 9 for
-  # its default export, and glob 9 finds nothing when given minimatch 11. This
-  # pair is kept as published; ember-cli-babel never passes the `root` option
-  # that would reach it.
-  "glob@9>minimatch": "^8.0.2"
+  # GHSA-3g3m-2fjr-6pw4, GHSA-g3hv-75wg-m249: babel-plugin-module-resolver
+  # (latest: 5.0.3, required by ember-cli-babel) asks for glob 9, which is in
+  # the range of the first advisory and brings minimatch 8, in the range of
+  # the second. It only calls glob.hasMagic and glob.sync on the default
+  # export, which glob 10 and later no longer have. glob 7 has both, is
+  # outside both advisories and is in the lockfile for broccoli anyway.
+  "babel-plugin-module-resolver>glob": "^7.2.3"
