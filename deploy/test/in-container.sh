@@ -6,7 +6,9 @@
 #              the installed drop-in as the caddy user, "start/restart koroku"
 #              runs the ExecStart line of the installed unit, so both are
 #              exercised for real
-#   docker     answers "docker info"; everything else is the real CLI
+#   systemctl  also remembers whether docker.service was started
+#   docker     answers "docker info" (live restore as daemon.json sets it once
+#              docker.service was started); everything else is the real CLI
 #   swapon     remembers that the swap file was enabled
 #   ufw        logs the call and remembers "enable"
 #   sshd       reports two configured ports ("sshd -T"), accepts "sshd -t"
@@ -26,10 +28,18 @@ echo "systemctl $*" >>/var/log/shim-calls.log
 pid_of() { cat "$STATE/$1.pid" 2>/dev/null || echo 0; }
 alive() {
   local pid
+  if [[ $1 == docker.service ]]; then
+    [[ -e $STATE/docker-on ]]
+    return
+  fi
   pid=$(pid_of "$1")
   [[ $pid != 0 ]] && kill -0 "$pid" 2>/dev/null
 }
 stop() {
+  if [[ $1 == docker.service ]]; then
+    rm -f "$STATE/docker-on"
+    return 0
+  fi
   if alive "$1"; then
     kill "$(pid_of "$1")"
     while alive "$1"; do sleep 0.2; done
@@ -41,6 +51,7 @@ start() {
     return 0
   fi
   case $1 in
+    docker.service) touch "$STATE/docker-on" ;;
     caddy.service)
       exec_start=$(sed -n 's/^ExecStart=\(\/.*\)$/\1/p' /etc/systemd/system/caddy.service.d/koroku.conf)
       # shellcheck disable=SC2086  # the unit's command line, split on spaces
@@ -77,6 +88,10 @@ cat >"$SHIMS/docker" <<'SHIM'
 #!/usr/bin/env bash
 if [[ ${1:-} == info ]]; then
   echo "docker info (stand-in: no daemon in the container)" >>/var/log/shim-calls.log
+  if [[ ${2:-} == --format ]]; then
+    [[ -e /run/shims/docker-on ]] || exit 1
+    jq -r '.["live-restore"] // false' /etc/docker/daemon.json
+  fi
   exit 0
 fi
 exec /usr/bin/docker "$@"
@@ -126,6 +141,21 @@ check() {
 }
 not() { ! "$@"; }
 called() { grep -qxF -- "$1" "$CALLS"; }
+# called_before A B: A was logged, and before the first B.
+called_before() {
+  local a b
+  a=$(grep -nxF -- "$1" "$CALLS" | head -n 1 | cut -d: -f1)
+  b=$(grep -nxF -- "$2" "$CALLS" | head -n 1 | cut -d: -f1)
+  [[ -n $a && -n $b && $a -lt $b ]]
+}
+all_runtime_held() {
+  local held pkg
+  held=$(apt-mark showhold)
+  for pkg in docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin caddy; do
+    grep -qxF "$pkg" <<<"$held" || return 1
+  done
+}
+version_of() { dpkg-query -W -f='${Version}' "$1"; }
 koroku_start_requested() { grep -qE '^systemctl (re)?start koroku\.service$' "$CALLS"; }
 mode_is() { [[ $(stat -c '%U:%G %a' "$1") == "$2" ]]; }
 caddy_config() { curl -fsS http://127.0.0.1:2019/config/ | jq -c .; }
@@ -181,7 +211,11 @@ fi
 check "daemon.json keeps dns" jq -e '.dns == ["192.0.2.53"]' /etc/docker/daemon.json
 check "daemon.json sets json-file with rotation and keeps other log options" \
   jq -e '.["log-driver"] == "json-file" and .["log-opts"] == {"labels": "app", "max-file": "3", "max-size": "10m"}' /etc/docker/daemon.json
+check "daemon.json turns live restore on and the userland proxy off" \
+  jq -e '.["live-restore"] == true and .["userland-proxy"] == false' /etc/docker/daemon.json
 check "previous daemon.json kept as backup" test -f /etc/docker/daemon.json.before-koroku
+check "Docker and Caddy are held" all_runtime_held
+check "docker not reloaded (it was not running)" not called "systemctl reload docker.service"
 check "docker was started, not restarted (first install)" not called "systemctl restart docker.service"
 check "/etc/koroku is root-only" mode_is /etc/koroku "root:root 700"
 check "/var/lib/koroku is root-only" mode_is /var/lib/koroku "root:root 700"
@@ -223,12 +257,14 @@ snapshot >/tmp/before
 
 echo
 echo "######## run 2: same command again, config filled in ########"
-provision /src/koroku
+provision /src/koroku 2>&1 | tee /tmp/run2.log
 echo
 echo "######## checks after run 2 ########"
 snapshot >/tmp/after2
 check "no managed file, key or permission changed" diff /tmp/before /tmp/after2
 check "docker not restarted" not called "systemctl restart docker.service"
+check "docker not reloaded" not called "systemctl reload docker.service"
+check "the summary lists every held package" grep -qx '    held at these versions: docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin caddy (upgrade them with --upgrade-runtime)' /tmp/run2.log
 check "caddy not restarted (already runs with --resume)" not called "systemctl restart caddy.service"
 check "swap file not enabled twice" not called "swapon /swapfile"
 check "ufw not enabled twice" not called "ufw --force enable"
@@ -280,9 +316,42 @@ check "caddy restarted to apply the changed drop-in" called "systemctl restart c
 check "Caddy came back with the configuration koroku loaded" caddy_has_console_route
 
 echo
+echo "######## run 5: a running Docker without live restore ########"
+jq 'del(.["live-restore"], .["userland-proxy"])' /etc/docker/daemon.json >/tmp/daemon.json.old
+cp /tmp/daemon.json.old /etc/docker/daemon.json
+: >"$CALLS"
+provision --skip-upgrade /src/koroku
+echo
+echo "######## checks after run 5 ########"
+check "daemon.json brought up to date" jq -e '.["live-restore"] == true and .["userland-proxy"] == false' /etc/docker/daemon.json
+check "docker reloaded (live restore) before it was restarted (userland proxy)" \
+  called_before "systemctl reload docker.service" "systemctl restart docker.service"
+
+echo
+echo "######## run 6: Docker and Caddy upgradable on a host without the hold ########"
+apt-mark unhold docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin caddy >/dev/null
+newest_compose=$(version_of docker-compose-plugin)
+older_compose=$(apt-cache madison docker-compose-plugin | awk -v v="$newest_compose" '$3 != v { print $3; exit }')
+apt-get install -y -qq --allow-downgrades "docker-compose-plugin=$older_compose" >/dev/null
+provision /src/koroku
+echo
+echo "######## checks after run 6 ########"
+check "the OS upgrade left the held Docker package alone ($older_compose)" test "$(version_of docker-compose-plugin)" = "$older_compose"
+check "Docker and Caddy are held again" all_runtime_held
+
+echo
+echo "######## run 7: --upgrade-runtime ########"
+provision --upgrade-runtime /src/koroku
+echo
+echo "######## checks after run 7 ########"
+check "--upgrade-runtime upgraded the held package ($newest_compose)" test "$(version_of docker-compose-plugin)" = "$newest_compose"
+check "Docker and Caddy are held after the upgrade" all_runtime_held
+
+echo
 echo "######## refusals ########"
 check "refuses a file that is not a runnable binary" not provision /etc/hostname
 check "refuses to run without the binary argument" not provision
+check "refuses --skip-upgrade together with --upgrade-runtime" not provision --skip-upgrade --upgrade-runtime /src/koroku
 check "refuses an invalid daemon.json instead of overwriting it" refuses_invalid_daemon_json
 
 echo
