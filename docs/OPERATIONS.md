@@ -35,7 +35,8 @@ sudo ./deploy/provision.sh ./koroku
 
 | オプション | 意味 |
 | --- | --- |
-| `--skip-upgrade` | 導入済みパッケージを更新しない。アプリが動いているホストで設定だけ当て直すときに使う（Docker が更新されると全コンテナが再起動するため） |
+| `--skip-upgrade` | 導入済みパッケージを更新しない。設定だけ当て直すときに使う |
+| `--upgrade-runtime` | 固定している Docker と Caddy も更新する（10 章）。`--skip-upgrade` とは併用できない |
 | `--http3` | `443/udp` も開ける（既定は閉じたまま。8.2 節） |
 | `--keep-ssh-password` | SSH のパスワードログインを止める手順（14）を飛ばす |
 | `--force` | Ubuntu 24.04、26.04 の amd64 以外でも続行する（未確認） |
@@ -46,12 +47,12 @@ sudo ./deploy/provision.sh ./koroku
 | --- | --- |
 | 1 | 実行条件の確認（root、OS、渡されたバイナリがこのホストで動くこと）。ここで失敗した場合はホストに何も変更を加えていない |
 | 2 | 基本パッケージ（`curl`、`gnupg`、`git`、`jq`、`bzip2`、`tzdata`、`ufw` など） |
-| 3 | `/etc/docker/daemon.json` に `json-file`、`max-size=10m`、`max-file=3` を設定。既存の設定は残して合成し、元のファイルは `daemon.json.before-koroku` に控える |
+| 3 | `/etc/docker/daemon.json` に `json-file`、`max-size=10m`、`max-file=3`、`live-restore: true`、`userland-proxy: false` を設定（8.6 節）。既存の設定は残して合成し、元のファイルは `daemon.json.before-koroku` に控える。Docker が動いていれば reload で live-restore を有効にする |
 | 4 | Caddy の初期設定（`/etc/caddy/koroku-initial.json`）と systemd の drop-in（`caddy.service.d/koroku.conf`）を、Caddy を入れる前に置く |
 | 5 | Docker と Caddy の公式 apt リポジトリを追加 |
-| 6 | `apt-get full-upgrade`（カーネルを含む） |
-| 7 | Docker Engine と Compose プラグイン。Compose が 2.30 未満なら止まる |
-| 8 | Caddy。2.8 未満なら止まる。アクセスログ用の `/var/log/caddy/apps`（`caddy` 所有、0750）を作る |
+| 6 | 導入済みの Docker と Caddy のパッケージを固定（`apt-mark hold`）してから、`apt-get full-upgrade`（カーネルを含む） |
+| 7 | Docker Engine と Compose プラグイン。Compose が 2.30 未満なら止まる。`daemon.json` の読み直せない設定が変わっていれば、live-restore が効いていることを確かめてから Docker を再起動する |
+| 8 | Caddy。2.8 未満なら止まる。アクセスログ用の `/var/log/caddy/apps`（`caddy` 所有、0750）を作る。Docker と Caddy のパッケージを固定する |
 | 9 | restic 0.19.1（公式リリースのバイナリ、SHA-256 を照合）を `/usr/local/bin/restic` に置く |
 | 10 | 2GB の swap ファイル `/swapfile` と `/etc/fstab` への登録。有効な swap が合計 2GB 以上あれば何もしない。続けて zswap を有効にする（`/etc/tmpfiles.d/koroku-zswap.conf` に置き、その場でも反映する） |
 | 11 | `/etc/koroku` と `/var/lib/koroku`（どちらも 0700）、`/etc/koroku/config.toml`（なければ例から作成、0600）、`/usr/local/bin/koroku`、`koroku.service` |
@@ -62,6 +63,7 @@ sudo ./deploy/provision.sh ./koroku
 | 16 | 結果のまとめと、再起動が必要かどうかの表示 |
 
 - **再実行できる。** 内容が同じファイルは書き換えず、変更がなければ Docker も Caddy も `koroku` も再起動しない。`koroku` のバイナリか unit が変わったときだけ `koroku` を再起動する。
+- **Docker と Caddy は上げない。** 最初の実行で入れた版に固定し、`--upgrade-runtime` を付けたときだけ上げる（10 章）。
 - **上書きしないもの。** `/etc/koroku/config.toml`、`master.key`、`restic.key`、`github-app.pem` は、存在すれば中身にも権限にも触れない（権限が緩いときは注意を表示するだけ）。
 - **再起動は自動でしない。** カーネルなどが更新されて再起動が必要なときは、最後に `REBOOT REQUIRED` と表示する。都合のよいときに `sudo systemctl reboot` する。Docker、Caddy、`koroku` は起動時に自動で立ち上がり、アプリのコンテナも `restart: unless-stopped` で戻る。
 - **途中で失敗したら。** 失敗したコマンドと行番号が表示される。原因を取り除いて同じコマンドをもう一度実行すればよい。
@@ -200,6 +202,11 @@ Ubuntu 24.04 の apt が配る restic は 0.16.4（2024 年初めの版）で、
 
 - **needrestart**: スクリプト中の apt は `NEEDRESTART_MODE=l`（一覧表示のみ）で動かす。自動再起動に任せると、スクリプトの途中で Docker が再起動され、コンテナも巻き込まれるため。古いライブラリを使い続けているサービスは、最後に案内される再起動で入れ替わる。
 - **Docker のログ設定**は、設定後に作られたコンテナから効く。既存のコンテナは次のデプロイで作り直されたときに切り替わる。
+- **Docker の live-restore と userland proxy**: `live-restore: true` で、Docker のデーモンが再起動してもコンテナは動き続ける。`userland-proxy: false` で、割当ポートへの転送が `docker-proxy` ではなく iptables になり、デーモンが止まっている間もアプリに届く（ARCHITECTURE 10.10）。
+  - 今の値は `docker info --format '{{.LiveRestoreEnabled}}'`（`true`）と `pgrep -c docker-proxy`（`0`）で見られる。
+  - デーモンが止まっている数秒の間は、コンテナどうしの名前解決（`db` など）ができない。起動するときの約 1 秒は割当ポートへの接続が拒否されるが、Caddy が待たせて送り直す。
+  - 設定を入れる前のホストでスクリプトを再実行すると、reload で live-restore を有効にしてから Docker を再起動する。コンテナは止まらない。live-restore が有効にならなかったときは再起動せず、まとめで知らせる（そのときの `systemctl restart docker` は全コンテナを再起動する）。
+- **Docker と Caddy のパッケージの固定**: `apt-mark showhold` に `docker-ce`、`docker-ce-cli`、`containerd.io`、`docker-buildx-plugin`、`docker-compose-plugin`、`caddy` が出る。手で `apt full-upgrade` しても上がらない。`unattended-upgrades` は、もともと Docker と Caddy のリポジトリを対象にしない。
 - **swap**: `/swapfile` を作るのは、有効な swap の合計が 2GB に満たないときだけ。OS イメージに最初から十分な swap があれば何も足さない。
 - **zswap**: swap に書き出すページを、先に RAM の中で圧縮して持つ（圧縮は `zstd`、使うのは RAM の最大 20%（カーネルの既定））。アクセスの少ないアプリのヒープはよく縮むので、ディスクの swap より速く、同じ RAM に多く載る。カーネル 6.8 以降では `shrinker_enabled` で、圧縮したページのうち古いものを `/swapfile` へ追い出す。起動のたびに systemd-tmpfiles が `/sys/module/zswap/parameters` に書く。状態は `grep -r . /sys/module/zswap/parameters` で、使われ具合は `sudo grep -r . /sys/kernel/debug/zswap` で見られる。zswap のないカーネルでは何もせず、まとめで知らせる。
 - **Caddy の `GOGC=50`**: drop-in の `Environment=GOGC=50` で、Caddy のヒープが前回の GC の 1.5 倍になったところで GC する（Go の既定は 2 倍）。常駐が 10 MiB ほど減る代わりに、CPU を少し多く使う。drop-in が変わったときは、スクリプトが Caddy を再起動する（`--resume` で経路はすぐ戻るが、開いていた接続は 1 度切れる）。
@@ -230,7 +237,23 @@ journalctl -u koroku -n 50 --no-pager
 
 ## 10. 日常の保守
 
-- **OS の更新**: Ubuntu の `unattended-upgrades` が入れるのはセキュリティ更新だけで、Docker と Caddy のリポジトリは対象外。月に一度ほど、デプロイのない時間に `sudo ./deploy/provision.sh ./koroku`（または `sudo apt update && sudo apt full-upgrade`）を実行する。**Docker が更新されるとデーモンが再起動し、全アプリのコンテナが数秒から数十秒止まる。**
+更新するものごとに、アプリへの影響が違う（ARCHITECTURE 10.10）。分けて行う。
+
+| 更新するもの | 手順 | アプリへの影響 |
+| --- | --- | --- |
+| `koroku` | 9 章（`provision.sh` は要らない） | なし。デプロイやバックアップが走っていないときに行う |
+| OS のパッケージ | 月に一度ほど `sudo ./deploy/provision.sh ./koroku`（または `sudo apt update && sudo apt full-upgrade`）。Docker と Caddy は固定してあるので上がらない | なし |
+| Docker と Caddy | 下の手順で、決めた時間に | Docker のパッチ版ではなし。Caddy は接続が 1 回切れる |
+| カーネル | 再起動 | 全体が 1 分ほど止まる |
+
+- **Ubuntu の `unattended-upgrades`** が入れるのはセキュリティ更新だけで、Docker と Caddy のリポジトリは対象外。
+- **Docker と Caddy の更新**: アクセスの少ない時間に、デプロイやバックアップが走っていないことを確かめて行う。
+  1. 上がる版を見る: `apt list --upgradable 2>/dev/null | grep -E '^(docker|containerd|caddy)'`
+  2. `sudo ./deploy/provision.sh --upgrade-runtime ./koroku`
+  - Docker がパッチ版の更新（`29.10.0` → `29.10.1` のように最後の数字だけ）なら、コンテナは動き続ける。マイナー版をまたぐ（`29.9` → `29.10`）ときは、スクリプトが「コンテナが再起動しうる」と知らせる。Docker の文書は、その場合の live-restore を保証していない。
+  - デーモンが止まっている数秒の間は、コンテナどうしの名前解決ができない。DB への新しい接続に失敗するアプリがありうる。
+  - Caddy が更新されると、パッケージが Caddy を再起動する。処理中のリクエストと WebSocket・SSE の接続が 1 回切れ、経路は `--resume` ですぐ戻る（8.3 節）。
+  - live-restore が効いていないホスト（設定を入れる前のまま）では、Docker を上げずに止まる。先に `--upgrade-runtime` なしで実行して設定を入れる。
 - **再起動**: カーネル更新のあとは `sudo systemctl reboot`。起動後に `systemctl is-active docker caddy koroku` と管理 UI を確かめる。
 - **状態の確認**: `systemctl status koroku caddy docker`、`journalctl -u koroku -f`、`sudo ufw status verbose`、`swapon --show`、`df -h /var/lib`。
 
@@ -411,7 +434,7 @@ curl -sSL "<heroku pg:backups:url の出力>" | sudo docker exec -i koroku-<slug
 | シェルの構文と静的検査 | 使い捨ての `ubuntu:24.04` コンテナで `bash -n` と `shellcheck`（0.9.0） | 指摘なし |
 | unit ファイル | `systemd-analyze verify`（systemd 255）。`koroku.service` と、パッケージの `caddy.service` に drop-in を重ねたもの | 警告なし |
 | Caddy の初期設定 | `caddy validate`（Caddy 2.11.9） | `Valid configuration` |
-| スクリプトの通し実行 | `deploy/test/dry-run.sh`。使い捨ての `ubuntu:24.04`（24.04.5）と `ubuntu:26.04`（26.04.1）のコンテナで、それぞれ 4 回続けて実行（4 回目は drop-in が古いホストの再実行） | 24.04 は 50 項目、26.04 は 49 項目（apt の restic が古いことの確認は 24.04 だけ）すべて成功 |
+| スクリプトの通し実行 | `deploy/test/dry-run.sh`。使い捨ての `ubuntu:24.04`（24.04.5）と `ubuntu:26.04`（26.04.1）のコンテナで、それぞれ 7 回続けて実行（4 回目は drop-in が古いホスト、5 回目は live-restore のない Docker が動いているホスト、6 回目は Docker と Caddy を固定していないホストの再実行、7 回目は `--upgrade-runtime`） | 24.04 は 63 項目、26.04 は 62 項目（apt の restic が古いことの確認は 24.04 だけ）すべて成功 |
 
 通し実行で確かめたこと:
 
@@ -424,6 +447,9 @@ curl -sSL "<heroku pg:backups:url の出力>" | sudo docker exec -i koroku-<slug
 - `caddy` ユーザーが `/var/log/caddy/apps` に書ける。
 - SSH の keepalive は 1 回目から入り（鍵の有無に関係なく）、2 回目以降は書き換えない。
 - root に鍵がない 1 回目は パスワードログインの設定に触れず、鍵を置いた 2 回目に drop-in を入れて reload し、3 回目は reload しない。
+- `daemon.json` に live-restore と userland proxy の設定が入る。それがない `daemon.json` で Docker が動いているホストで再実行すると、Docker を reload してから再起動する。
+- Docker と Caddy のパッケージが固定される。固定のない古い版のホストで再実行しても `full-upgrade` がそれを上げず、`--upgrade-runtime` で上がって固定し直される。`--skip-upgrade` との併用は断る。
+- Docker のデーモンが実際に live-restore と userland proxy をどう扱うかは、入れ子の Docker で別に確かめた（ARCHITECTURE 10.10）。
 
 コンテナには systemd もカーネルも本物のネットワークもないので、zswap はその場では反映できず（「zswap がない」と知らせる経路を通る）、`systemctl`、`swapon`、`ufw`、`sshd`、`docker info` は呼び出しを記録するだけの代役に差し替えている。つまり、これらが実際に何をするかは確かめていない。
 
@@ -445,6 +471,8 @@ curl -sSL "<heroku pg:backups:url の出力>" | sudo docker exec -i koroku-<slug
 - [ ] **Caddy の `GOGC`**: `sudo cat /proc/$(pidof caddy)/environ | tr '\0' '\n' | grep GOGC` で効いているか。システムの「状態」タブで Caddy のメモリが減ったか。
 - [ ] **OOM の順序**: 公式パッケージの dockerd が `-500`、containerd が `-999` で動いているか（`systemctl show -p OOMScoreAdjust docker containerd`）。Caddy が `-450` か。本番と staging のアプリを並べてホスト全体のメモリを使い切らせたとき、staging のコンテナから止まるか、本番のコンテナの `memory.low`（`/sys/fs/cgroup/system.slice/docker-<id>.scope/memory.low`）が予約の値か。
 - [ ] **Docker のログ設定**: 実際のデーモンが `daemon.json` を読み、新しいコンテナのログが 10MB × 3 で回るか（コンテナではデーモンを起動していない）。
+- [ ] **Docker の live-restore と userland proxy**: 公式パッケージの Docker を systemd の下で動かして確かめる。設定を入れる前のホストでスクリプトを再実行したとき、`systemctl reload docker` で live-restore が有効になり、続く再起動でアプリのコンテナの作成時刻が変わらず、`docker-proxy` がなくなること。`--upgrade-runtime` でのパッチ版の更新（`docker-ce` と `containerd.io` のパッケージの再起動）の間、外から `https://<slug>.<base>/` へ 0.2 秒ごとに送ったリクエストが 5xx と接続エラーにならないこと。ufw と共存し、割当ポートが外から届かないこと（受け入れシナリオ 4）。入れ子の Docker（公式の静的バイナリ）では確かめてある（ARCHITECTURE 10.10）。
+- [ ] **パッケージの固定**: `apt full-upgrade` が固定した Docker と Caddy を上げず、`--upgrade-runtime` が上げて固定し直すこと（使い捨てのコンテナでは確かめてある）。
 - [ ] **証明書**: Let's Encrypt（staging、本番）での発行。`443/udp` を閉じた状態でブラウザが支障なく HTTP/2 で通信するか。
 - [ ] **needrestart**: `NEEDRESTART_MODE=l` で、スクリプトの途中にサービスが自動再起動されないこと。
 - [ ] **SSH の keepalive**: 実機で、放置したセッションが固まらず、回線が切れたクライアントのセッションが約 2 分で消えること。

@@ -35,9 +35,10 @@ const (
 	// tries the upstream again every upstreamTryInterval until
 	// upstreamTryDuration has passed, so a short restart becomes a slow
 	// response instead of a 502. Caddy retries any method when the
-	// connection could not be made (nothing was sent), but only GET once
-	// a connection was made, which is what docker-proxy gives while the
-	// app inside the container is not listening (ARCHITECTURE 8).
+	// connection could not be made (nothing was sent), which is what a host
+	// without Docker's userland proxy gives while the app is not listening.
+	// With docker-proxy the connection is made and then closed, and Caddy
+	// retries only GET (ARCHITECTURE 8, 10.10).
 	upstreamTryDuration = "30s"
 	upstreamTryInterval = "250ms"
 

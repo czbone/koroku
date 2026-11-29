@@ -30,6 +30,11 @@ readonly MIN_CADDY_VERSION=2.8.0
 readonly RESTIC_VERSION=0.19.1
 readonly RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
 
+# Held with apt-mark, so that an OS upgrade never upgrades them: a Docker
+# upgrade across minor releases may restart every container, a Caddy upgrade
+# restarts Caddy. --upgrade-runtime upgrades them (ARCHITECTURE 10.10).
+readonly RUNTIME_PACKAGES=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin caddy)
+
 # Ubuntu releases (VERSION_ID) the script is tested on, amd64 only.
 readonly SUPPORTED_UBUNTU_VERSIONS=(24.04 26.04)
 
@@ -79,8 +84,12 @@ again safely.
 
 Options:
   --skip-upgrade  Do not upgrade packages that are already installed. Use it
-                  to re-apply the configuration on a host with running apps:
-                  a Docker upgrade restarts every container.
+                  to re-apply the configuration only.
+  --upgrade-runtime
+                  Also upgrade Docker and Caddy, which are otherwise held at
+                  the installed versions. Containers keep running across a
+                  Docker patch release; Caddy restarts and closes open
+                  connections once. Run it at a quiet time.
   --http3         Also open 443/udp so that HTTP/3 reaches Caddy. Off by
                   default; see docs/OPERATIONS.md.
   --keep-ssh-password
@@ -157,6 +166,46 @@ apt_install() {
   fi
 }
 
+# Packages of RUNTIME_PACKAGES: installed when missing, upgraded only with
+# --upgrade-runtime.
+apt_install_runtime() {
+  if [[ $UPGRADE_RUNTIME == 1 ]]; then
+    apt-get "${APT_OPTIONS[@]}" install --allow-change-held-packages "$@"
+  else
+    apt-get "${APT_OPTIONS[@]}" install --no-upgrade "$@"
+  fi
+}
+
+installed_version() {
+  dpkg-query -W -f='${Version}' "$1" 2>/dev/null || true
+}
+
+candidate_version() {
+  apt-cache policy "$1" | awk '/Candidate:/ { print $2 }'
+}
+
+# upstream_version 5:29.10.1-1~ubuntu.24.04~noble prints 29.10.1.
+upstream_version() {
+  sed -E 's/^[0-9]+://; s/-[^-]*$//' <<<"$1"
+}
+
+hold_runtime_packages() {
+  local pkg installed=()
+  for pkg in "${RUNTIME_PACKAGES[@]}"; do
+    if [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true) == *' ok installed' ]]; then
+      installed+=("$pkg")
+    fi
+  done
+  if ((${#installed[@]} > 0)); then
+    apt-mark hold "${installed[@]}" >/dev/null
+  fi
+  HELD_PACKAGES=${installed[*]}
+}
+
+docker_live_restore_on() {
+  [[ $(docker info --format '{{.LiveRestoreEnabled}}' 2>/dev/null || true) == true ]]
+}
+
 # --- Steps ------------------------------------------------------------------
 
 check_host() {
@@ -228,10 +277,16 @@ install_base_packages() {
   apt_install ca-certificates curl gnupg git jq bzip2 tzdata ufw
 }
 
-# Docker's log rotation settings go in before the package is installed, so
-# that the daemon starts with them the first time.
+# Docker's settings go in before the package is installed, so that the daemon
+# starts with them the first time, and before any upgrade, so that a running
+# daemon has live restore on before a package restarts it:
+#   log rotation    applies to containers created from now on
+#   live-restore    containers keep running while the daemon restarts
+#   userland-proxy  off: published ports are forwarded by iptables, which
+#                   keeps working while the daemon is down; docker-proxy
+#                   would exit with it (ARCHITECTURE 10.10)
 configure_docker_daemon() {
-  step "Configuring Docker log rotation (/etc/docker/daemon.json)"
+  step "Configuring the Docker daemon (/etc/docker/daemon.json)"
   local file=/etc/docker/daemon.json current='{}' merged
   mkdir -p /etc/docker
   if [[ -s $file ]]; then
@@ -244,9 +299,11 @@ configure_docker_daemon() {
   merged=$(jq -S '
     .["log-driver"] = "json-file"
     | .["log-opts"] = ((.["log-opts"] // {}) + {"max-size": "10m", "max-file": "3"})
+    | .["live-restore"] = true
+    | .["userland-proxy"] = false
   ' <<<"$current")
 
-  DOCKER_DAEMON_CHANGED=0
+  DOCKER_RESTART_NEEDED=0
   if [[ -f $file && $merged == "$current" ]]; then
     info "already set"
     return 0
@@ -257,8 +314,28 @@ configure_docker_daemon() {
   fi
   printf '%s\n' "$merged" >"$WORK_DIR/daemon.json"
   install_file "$WORK_DIR/daemon.json" "$file" 0644
-  DOCKER_DAEMON_CHANGED=$FILE_CHANGED
-  info "written (applies to containers created from now on)"
+  info "written"
+  if ! systemctl is-active --quiet docker.service; then
+    return 0
+  fi
+
+  # The daemon reads live-restore again on SIGHUP, but not the others.
+  systemctl reload docker.service
+  local i
+  for ((i = 0; i < 20; i++)); do
+    if docker_live_restore_on; then
+      break
+    fi
+    sleep 0.5
+  done
+  if docker_live_restore_on; then
+    info "reloaded Docker: live restore is on, running containers were left alone"
+  else
+    note "Docker did not turn live restore on when reloaded; see 'journalctl -u docker'. A restart of Docker would restart every container"
+  fi
+  if [[ $(jq -S 'del(.["live-restore"])' <<<"$merged") != "$(jq -S 'del(.["live-restore"])' <<<"$current")" ]]; then
+    DOCKER_RESTART_NEEDED=1
+  fi
 }
 
 # Caddy's first start must already use the drop-in: the package's default
@@ -301,26 +378,68 @@ add_package_repositories() {
 }
 
 upgrade_system() {
+  # Held first, so that a host provisioned before the hold does not get
+  # Docker and Caddy upgraded by this run.
+  hold_runtime_packages
   if [[ $SKIP_UPGRADE == 1 ]]; then
     step "Skipping the system upgrade (--skip-upgrade)"
     return 0
   fi
-  step "Upgrading all packages, including the kernel"
+  step "Upgrading the OS packages, including the kernel (Docker and Caddy are held)"
   apt-get "${APT_OPTIONS[@]}" full-upgrade
+}
+
+# Says what --upgrade-runtime is about to do to the apps.
+plan_runtime_upgrade() {
+  if [[ $UPGRADE_RUNTIME != 1 ]]; then
+    return 0
+  fi
+  step "Checking the Docker and Caddy upgrades (--upgrade-runtime)"
+  local have want
+  have=$(installed_version docker-ce)
+  want=$(candidate_version docker-ce)
+  if [[ -z $have ]]; then
+    info "Docker is not installed yet"
+  elif [[ $have == "$want" ]]; then
+    info "Docker $(upstream_version "$have") is the newest"
+  else
+    if ! docker_live_restore_on; then
+      die "Docker's live restore is not on, so upgrading Docker would restart every container; run this script without --upgrade-runtime first"
+    fi
+    have=$(upstream_version "$have")
+    want=$(upstream_version "$want")
+    if [[ ${have%.*} == "${want%.*}" ]]; then
+      info "Docker $have -> $want: a patch release, containers keep running (live restore)"
+    else
+      note "Docker $have -> $want crosses a minor release; live restore is promised for patch releases only, so containers may restart"
+    fi
+  fi
+  have=$(installed_version caddy)
+  want=$(candidate_version caddy)
+  if [[ -n $have && $have != "$want" ]]; then
+    note "Caddy $(upstream_version "$have") -> $(upstream_version "$want"): the package restarts Caddy, which closes open connections once"
+  fi
 }
 
 install_docker() {
   step "Installing Docker Engine and the Compose plugin"
-  local had_docker=0
+  local had_docker=0 before
   if command -v dockerd >/dev/null 2>&1; then
     had_docker=1
   fi
-  apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  before=$(installed_version docker-ce)
+  apt_install_runtime docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 
   systemctl enable docker.service
-  if [[ $had_docker == 1 && $DOCKER_DAEMON_CHANGED == 1 ]]; then
-    note "restarted Docker to apply daemon.json; running containers were restarted with it"
-    systemctl restart docker.service
+  if [[ $had_docker == 1 && $DOCKER_RESTART_NEEDED == 1 && $before != "$(installed_version docker-ce)" ]]; then
+    info "the upgraded package restarted Docker, which applied daemon.json"
+  elif [[ $had_docker == 1 && $DOCKER_RESTART_NEEDED == 1 ]]; then
+    if docker_live_restore_on; then
+      systemctl restart docker.service
+      note "restarted Docker to apply daemon.json; containers kept running (live restore)"
+    else
+      note "daemon.json changed, but Docker was not restarted: without live restore every container would restart with it. Run 'systemctl restart docker' at a quiet time"
+    fi
   else
     systemctl start docker.service
   fi
@@ -341,6 +460,12 @@ install_docker() {
   COMPOSE_VERSION=$(docker compose version --short)
   COMPOSE_VERSION=${COMPOSE_VERSION#v}
   info "Docker $DOCKER_VERSION, Compose $COMPOSE_VERSION"
+  if docker_live_restore_on; then
+    DOCKER_LIVE_RESTORE=on
+  else
+    DOCKER_LIVE_RESTORE=off
+    note "Docker's live restore is off although daemon.json sets it; see 'journalctl -u docker'"
+  fi
   if ! version_ge "$COMPOSE_VERSION" "$MIN_COMPOSE_VERSION"; then
     die "Docker Compose $COMPOSE_VERSION is older than $MIN_COMPOSE_VERSION, which koroku needs for !override and !reset"
   fi
@@ -358,7 +483,7 @@ caddy_runs_with_resume() {
 
 install_caddy() {
   step "Installing Caddy"
-  apt_install caddy
+  apt_install_runtime caddy
 
   CADDY_VERSION=$(caddy version | awk '{print $1}')
   CADDY_VERSION=${CADDY_VERSION#v}
@@ -400,6 +525,12 @@ install_caddy() {
     die "the Caddy admin API does not answer on $CADDY_ADMIN_URL; see 'journalctl -u caddy'"
   fi
   info "admin API answers on $CADDY_ADMIN_URL"
+}
+
+hold_runtime() {
+  step "Holding Docker and Caddy at the installed versions"
+  hold_runtime_packages
+  info "held: $HELD_PACKAGES (upgrade them with --upgrade-runtime)"
 }
 
 install_restic() {
@@ -750,7 +881,8 @@ reboot_needed() {
 
 summary() {
   step "Summary"
-  info "Docker $DOCKER_VERSION, Compose $COMPOSE_VERSION, Caddy $CADDY_VERSION, restic $RESTIC_INSTALLED_VERSION"
+  info "Docker $DOCKER_VERSION (live restore $DOCKER_LIVE_RESTORE), Compose $COMPOSE_VERSION, Caddy $CADDY_VERSION, restic $RESTIC_INSTALLED_VERSION"
+  info "held at these versions: $HELD_PACKAGES (upgrade them with --upgrade-runtime)"
   info "koroku $KOROKU_VERSION: $KOROKU_STATE"
   if [[ $HTTP3 == 1 ]]; then
     info "firewall: tcp ${SSH_PORTS% } (ssh), 80, 443 and udp 443 (HTTP/3)"
@@ -810,6 +942,7 @@ EOF
 
 FORCE=0
 SKIP_UPGRADE=0
+UPGRADE_RUNTIME=0
 HTTP3=0
 KEEP_SSH_PASSWORD=0
 KOROKU_BINARY=''
@@ -817,6 +950,7 @@ while (($# > 0)); do
   case $1 in
     --force) FORCE=1 ;;
     --skip-upgrade) SKIP_UPGRADE=1 ;;
+    --upgrade-runtime) UPGRADE_RUNTIME=1 ;;
     --http3) HTTP3=1 ;;
     --keep-ssh-password) KEEP_SSH_PASSWORD=1 ;;
     -h | --help)
@@ -841,6 +975,9 @@ if [[ -z $KOROKU_BINARY ]]; then
   usage >&2
   die "the path of the koroku binary is required"
 fi
+if [[ $SKIP_UPGRADE == 1 && $UPGRADE_RUNTIME == 1 ]]; then
+  die "--skip-upgrade and --upgrade-runtime cannot be used together"
+fi
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 readonly SCRIPT_DIR
@@ -848,7 +985,8 @@ readonly SCRIPT_DIR
 # Values filled in by the steps and read by the summary.
 OS_CODENAME='' OS_ARCH='' KOROKU_VERSION='' KOROKU_STATE='' KOROKU_FAILED=0
 DOCKER_VERSION='' COMPOSE_VERSION='' CADDY_VERSION='' RESTIC_INSTALLED_VERSION=''
-DOCKER_DAEMON_CHANGED=0 KOROKU_BINARY_CHANGED=0 KOROKU_UNIT_CHANGED=0 CONFIG_CREATED=0
+DOCKER_RESTART_NEEDED=0 DOCKER_LIVE_RESTORE='' HELD_PACKAGES=''
+KOROKU_BINARY_CHANGED=0 KOROKU_UNIT_CHANGED=0 CONFIG_CREATED=0
 SSH_PORTS='' SSH_STATE=''
 
 export DEBIAN_FRONTEND=noninteractive
@@ -873,9 +1011,11 @@ install_base_packages
 configure_docker_daemon
 configure_caddy_unit
 add_package_repositories
+plan_runtime_upgrade
 upgrade_system
 install_docker
 install_caddy
+hold_runtime
 install_restic
 setup_swap
 setup_zswap
