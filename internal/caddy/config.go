@@ -42,6 +42,13 @@ const (
 	upstreamTryDuration = "30s"
 	upstreamTryInterval = "250ms"
 
+	// Requests to koroku itself (the console, webhooks, the access gate and
+	// the wake of sleeping apps) are held while koroku restarts for an
+	// update: it does not listen for a few seconds, so no connection is made
+	// and every method can be retried. Shorter than the 10 s GitHub waits
+	// for a webhook delivery before it gives up for good (ARCHITECTURE 8).
+	korokuTryDuration = "10s"
+
 	// Rotation of the per-app access logs. A later collector ships them to
 	// object storage; these values only bound the local disk usage.
 	accessLogRollSizeMB   = 50
@@ -348,6 +355,7 @@ func consoleRoute(in Input) obj {
 			"headers":   dropWakeHeader(),
 			// The console streams deploy logs over SSE: never buffer responses.
 			"flush_interval": -1,
+			"load_balancing": korokuRetries(),
 		}},
 		"terminal": true,
 	}
@@ -453,9 +461,10 @@ func gateRoutes(app App, gateUpstream string) []obj {
 		{
 			"match": []obj{{"path": []string{GateAuthPrefix + "*"}}},
 			"handle": []obj{{
-				"handler":   "reverse_proxy",
-				"upstreams": toKoroku,
-				"headers":   dropWakeHeader(),
+				"handler":        "reverse_proxy",
+				"upstreams":      toKoroku,
+				"headers":        dropWakeHeader(),
+				"load_balancing": korokuRetries(),
 			}},
 			"terminal": true,
 		},
@@ -485,6 +494,7 @@ func gateRoutes(app App, gateUpstream string) []obj {
 			"match":  obj{"status_code": []int{2}},
 			"routes": []obj{{"handle": []obj{{"handler": "vars"}}}},
 		}},
+		"load_balancing": korokuRetries(),
 	}
 	checkRoute := obj{"handle": []obj{check}}
 	if len(app.ExemptPaths) > 0 {
@@ -600,8 +610,9 @@ func upstream(app App, korokuUpstream string) obj {
 }
 
 // wakeProxy forwards to koroku, which wakes the app, waits for it and
-// proxies the request on. Responses stream like the app's own. It has no
-// retries: koroku holds the request itself.
+// proxies the request on. Responses stream like the app's own. Once koroku
+// answers it holds the request itself; Caddy only retries while koroku is
+// not listening.
 func wakeProxy(app App, korokuUpstream string) obj {
 	return obj{
 		"handler":   "reverse_proxy",
@@ -611,7 +622,13 @@ func wakeProxy(app App, korokuUpstream string) obj {
 		}}},
 		"flush_interval":     -1,
 		"stream_close_delay": streamCloseDelay,
+		"load_balancing":     korokuRetries(),
 	}
+}
+
+// korokuRetries holds a request to koroku while it restarts.
+func korokuRetries() obj {
+	return obj{"try_duration": korokuTryDuration, "try_interval": upstreamTryInterval}
 }
 
 // CheckExemptPath accepts a path prefix that may skip the access protection:

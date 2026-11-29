@@ -24,6 +24,7 @@ import (
 	"github.com/tricknotes/koroku/internal/backup"
 	"github.com/tricknotes/koroku/internal/clock"
 	"github.com/tricknotes/koroku/internal/compose"
+	"github.com/tricknotes/koroku/internal/drain"
 	"github.com/tricknotes/koroku/internal/runner"
 	"github.com/tricknotes/koroku/internal/secrets"
 	"github.com/tricknotes/koroku/internal/store"
@@ -92,6 +93,10 @@ type Options struct {
 	CommandTimeout time.Duration
 	// RestartTimeout bounds the restart of the database. Default 5m.
 	RestartTimeout time.Duration
+	// Gate registers the work, and holds the hourly shipping and the daily
+	// base backups back while koroku drains for an update (ARCHITECTURE
+	// 10.10). Nil admits all.
+	Gate *drain.Gate
 }
 
 // Service runs the archiving of every app with point-in-time recovery.
@@ -102,7 +107,7 @@ type Service struct {
 	// started by deployments.
 	mu sync.Mutex
 
-	queue    chan int64
+	queue    chan preparation
 	pendMu   sync.Mutex
 	needBase map[int64]bool
 }
@@ -127,7 +132,14 @@ func New(opts Options) *Service {
 	if opts.RestartTimeout <= 0 {
 		opts.RestartTimeout = 5 * time.Minute
 	}
-	return &Service{opts: opts, queue: make(chan int64, 64), needBase: map[int64]bool{}}
+	return &Service{opts: opts, queue: make(chan preparation, 64), needBase: map[int64]bool{}}
+}
+
+// preparation is a preparation queued after a deployment; done leaves the
+// list of work in progress once it is over.
+type preparation struct {
+	appID int64
+	done  func()
 }
 
 // Available reports whether snapshots can be stored: backups are
@@ -443,6 +455,7 @@ func (s *Service) restart(ctx context.Context, app store.App, service string) er
 // settings are reset and the database restarted before a deployment
 // removes the mount, so that no segment is dropped silently meanwhile.
 func (s *Service) Disable(ctx context.Context, app store.App, service string) error {
+	defer s.opts.Gate.Hold(app.Slug + ": point-in-time recovery off")()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.opts.Engine.WithAppLock(ctx, app.ID, func(ctx context.Context) error {

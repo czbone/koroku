@@ -90,7 +90,7 @@ func TestSleepLeavesAppsThatMustNotSleep(t *testing.T) {
 
 func TestSleepIsRefusedWhileTheAppIsBusy(t *testing.T) {
 	h, app := sleepyApp(t)
-	release, err := h.engine.beginOp(context.Background(), app)
+	release, err := h.engine.beginOp(context.Background(), app, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestWakeOutlivesTheRequest(t *testing.T) {
 	h, app := sleepyApp(t)
 	app = h.putToSleep(app)
 	// Another operation holds the app: the wake waits for it.
-	release, err := h.engine.beginOp(context.Background(), app)
+	release, err := h.engine.beginOp(context.Background(), app, "test")
 	if err != nil {
 		t.Fatal(err)
 	}

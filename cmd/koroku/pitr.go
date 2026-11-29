@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/tricknotes/koroku/internal/deploy"
+	"github.com/tricknotes/koroku/internal/drain"
 	"github.com/tricknotes/koroku/internal/pitr"
 	"github.com/tricknotes/koroku/internal/store"
 )
@@ -27,6 +29,7 @@ func (rs statusReporters) Report(change deploy.StatusChange) {
 type pitrReporter struct {
 	store   *store.Store
 	service *pitr.Service
+	gate    *drain.Gate
 }
 
 // RequestBase implements deploy.PITRHooks.
@@ -40,7 +43,12 @@ func (r *pitrReporter) Report(change deploy.StatusChange) {
 	if r.service == nil {
 		return
 	}
+	// The engine reports while the deployment is still registered with the
+	// gate: holding it until the preparation is queued leaves no moment when
+	// a drain sees nothing to wait for (ARCHITECTURE 10.10).
+	done := r.gate.Hold(fmt.Sprintf("deployment #%d: point-in-time recovery", change.DeploymentID))
 	go func() {
+		defer done()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		d, err := r.store.GetDeployment(ctx, change.DeploymentID)

@@ -20,8 +20,9 @@ import (
 // TestCaddyHoldsRequestsWhileAppIsDown runs a real Caddy with the
 // generated configuration in front of an app port where nothing listens
 // yet, as during the recreation of the app's containers, and checks that a
-// GET and a POST with a body wait and reach the app once it listens
-// (ARCHITECTURE 8).
+// GET and a POST with a body wait and reach the app once it listens. A POST
+// to the console (a webhook, say) waits in the same way while koroku is not
+// listening, as during its restart (ARCHITECTURE 8).
 func TestCaddyHoldsRequestsWhileAppIsDown(t *testing.T) {
 	t.Parallel()
 	const image = "caddy:2"
@@ -35,12 +36,10 @@ func TestCaddyHoldsRequestsWhileAppIsDown(t *testing.T) {
 		consoleHost = "console.dev.example.com"
 		appHost     = "hold.dev.example.com"
 	)
-	appPort := freePort(t)
+	appPort, consolePort := freePort(t), freePort(t)
 	config, err := caddy.Generate(caddy.Input{
-		ConsoleHost: consoleHost,
-		// Nothing listens there either: the console answers 502 at once,
-		// which tells that Caddy is up.
-		ConsoleUpstream: fmt.Sprintf("127.0.0.1:%d", freePort(t)),
+		ConsoleHost:     consoleHost,
+		ConsoleUpstream: fmt.Sprintf("127.0.0.1:%d", consolePort),
 		ListenIP:        "127.0.0.1",
 		InternalCA:      true,
 		Apps:            []caddy.App{{Slug: "hold", HostPort: appPort, Hostnames: []string{appHost}}},
@@ -59,20 +58,6 @@ func TestCaddyHoldsRequestsWhileAppIsDown(t *testing.T) {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Caddy's local CA
 		},
 	}
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		res, err := client.Get("https://" + consoleHost + "/")
-		if err == nil {
-			_ = res.Body.Close()
-			if res.StatusCode == http.StatusBadGateway {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("caddy did not come up: %v\n%s", err, caddyLog.String())
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
 
 	type result struct {
 		status  int
@@ -80,7 +65,7 @@ func TestCaddyHoldsRequestsWhileAppIsDown(t *testing.T) {
 		elapsed time.Duration
 		err     error
 	}
-	send := func(method, body string) <-chan result {
+	send := func(method, host, body string) <-chan result {
 		ch := make(chan result, 1)
 		go func() {
 			start := time.Now()
@@ -88,7 +73,7 @@ func TestCaddyHoldsRequestsWhileAppIsDown(t *testing.T) {
 			if body != "" {
 				reader = strings.NewReader(body)
 			}
-			req, err := http.NewRequest(method, "https://"+appHost+"/path", reader)
+			req, err := http.NewRequest(method, "https://"+host+"/path", reader)
 			if err != nil {
 				ch <- result{err: err}
 				return
@@ -104,29 +89,33 @@ func TestCaddyHoldsRequestsWhileAppIsDown(t *testing.T) {
 		}()
 		return ch
 	}
-	get := send(http.MethodGet, "")
-	post := send(http.MethodPost, "payload-of-the-form")
+	get := send(http.MethodGet, appHost, "")
+	post := send(http.MethodPost, appHost, "payload-of-the-form")
+	webhook := send(http.MethodPost, consoleHost, "payload-of-the-webhook")
 
-	// The app comes up a while later.
+	// The app and koroku come up a while later.
 	const downFor = 2 * time.Second
 	time.Sleep(downFor)
-	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", appPort))
-	if err != nil {
-		t.Fatalf("listen on the app port: %v", err)
+	for _, port := range []int{appPort, consolePort} {
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			t.Fatalf("listen on %d: %v", port, err)
+		}
+		srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			_, _ = fmt.Fprintf(w, "%s %s body=%q", r.Method, r.URL.Path, b)
+		})}
+		go func() { _ = srv.Serve(l) }()
+		t.Cleanup(func() { _ = srv.Close() })
 	}
-	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		_, _ = fmt.Fprintf(w, "%s %s body=%q", r.Method, r.URL.Path, b)
-	})}
-	go func() { _ = srv.Serve(l) }()
-	t.Cleanup(func() { _ = srv.Close() })
 
 	for name, c := range map[string]struct {
 		ch   <-chan result
 		want string
 	}{
-		"GET":  {get, `GET /path body=""`},
-		"POST": {post, `POST /path body="payload-of-the-form"`},
+		"GET":                 {get, `GET /path body=""`},
+		"POST":                {post, `POST /path body="payload-of-the-form"`},
+		"POST to the console": {webhook, `POST /path body="payload-of-the-webhook"`},
 	} {
 		r := <-c.ch
 		switch {

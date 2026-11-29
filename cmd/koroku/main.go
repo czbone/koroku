@@ -22,6 +22,7 @@ import (
 	"github.com/tricknotes/koroku/internal/config"
 	"github.com/tricknotes/koroku/internal/deploy"
 	"github.com/tricknotes/koroku/internal/domains"
+	"github.com/tricknotes/koroku/internal/drain"
 	"github.com/tricknotes/koroku/internal/github"
 	"github.com/tricknotes/koroku/internal/gitrepo"
 	"github.com/tricknotes/koroku/internal/idle"
@@ -58,6 +59,9 @@ const usage = `Usage: koroku <command> [flags]
 Commands:
   serve            Run the API server and deploy worker
   check            Check the host and the external services against config.toml
+  check-config     Check that config.toml can be read
+  upgrade          Replace koroku with a new binary once its work is done, and restart it
+  drain            Let the running koroku finish its work and start no new work
   run              Run a command in a container of an app (interactive)
   restore-system   Restore the database and configuration from a backup (new host)
   version          Print the version
@@ -75,6 +79,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return serve(ctx, args[1:], stderr, nil)
 	case "check":
 		return check(ctx, args[1:], stdout, stderr)
+	case "check-config":
+		return checkConfig(args[1:], stdout, stderr)
+	case "upgrade":
+		return upgradeCommand(ctx, args[1:], stdout, stderr)
+	case "drain":
+		return drainCommand(ctx, args[1:], stdout, stderr)
 	case "run":
 		return runConsole(ctx, args[1:], stdConsoleIO(stdout, stderr), runner.Exec{})
 	case "restore-system":
@@ -174,6 +184,9 @@ func serve(ctx context.Context, args []string, stderr io.Writer, ready chan<- st
 
 	run := runner.Exec{}
 	clk := clock.System{}
+	// The long-running work registers here; koroku upgrade and koroku drain
+	// wait for it through the control socket (ARCHITECTURE 10.10).
+	gate := &drain.Gate{Now: clk.Now}
 	prober := system.Host{DataDir: cfg.DataDir, Runner: run}
 	fetcher := gitrepo.Fetcher{Runner: run, AllowFileURLs: cfg.Deploy.AllowFileRepos}
 
@@ -249,6 +262,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer, ready chan<- st
 		DiskLimitPercent: cfg.Deploy.DiskUsageLimitPercent,
 		PruneImages:      cfg.Deploy.PruneImages,
 		TaskTimeout:      time.Duration(cfg.Tasks.TimeoutMinutes) * time.Minute,
+		Gate:             gate,
 	}
 	apiOpts := api.Options{
 		Config:  cfg,
@@ -407,7 +421,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer, ready chan<- st
 			return err
 		}
 		backups, err = newBackupService(ctx, cfg, filepath.Dir(*configPath), st,
-			backupDeps{runner: run, clock: clk, logger: logger, controller: controller})
+			backupDeps{runner: run, clock: clk, logger: logger, controller: controller, gate: gate})
 		if err != nil {
 			return err
 		}
@@ -419,7 +433,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer, ready chan<- st
 		logger.Warn("backups are disabled: " + reason)
 	}
 
-	pitrReports := &pitrReporter{store: st}
+	pitrReports := &pitrReporter{store: st, gate: gate}
 	deployOpts.Status = append(statusReports, pitrReports)
 	deployOpts.PITR = pitrReports
 	deployOpts.TrashDir = filepath.Join(cfg.DataDir, "restore-trash")
@@ -430,7 +444,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer, ready chan<- st
 	if backups != nil {
 		pitrService := pitr.New(pitr.Options{
 			Store: st, Repo: backups.manager, Engine: engine, Runner: run, Clock: clk, Logger: logger,
-			AppsDir: deployOpts.AppsDir, Hour: cfg.Backup.Hour, Location: cfg.Location(),
+			AppsDir: deployOpts.AppsDir, Hour: cfg.Backup.Hour, Location: cfg.Location(), Gate: gate,
 			DiskFull: func() bool {
 				disk, err := prober.DiskUsage()
 				return err == nil && disk.UsedPercent >= float64(cfg.LogDiskStopPercent())
@@ -503,6 +517,18 @@ func serve(ctx context.Context, args []string, stderr io.Writer, ready chan<- st
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	// Without the control socket koroku runs on; only koroku upgrade and
+	// koroku drain need it.
+	controlServer := &http.Server{
+		Handler:           controlHandler(gate, engine.Notify, version, logger),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	if l, err := listenControl(controlSocketPath(cfg.DataDir)); err != nil {
+		logger.Error("koroku upgrade and koroku drain are unavailable", "error", err)
+	} else {
+		go func() { _ = controlServer.Serve(l) }()
+		defer func() { _ = controlServer.Close() }()
 	}
 	logger.Info("koroku listening", "addr", listener.Addr().String(), "version", version)
 	if ready != nil {

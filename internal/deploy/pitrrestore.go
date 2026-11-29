@@ -99,7 +99,7 @@ func (e *Engine) StartPITRRestore(ctx context.Context, app store.App, target tim
 		return store.PITRRestore{}, err
 	}
 
-	release, err := e.beginOp(ctx, app)
+	release, err := e.beginOp(ctx, app, "point-in-time restore")
 	if err != nil {
 		return store.PITRRestore{}, err
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/tricknotes/koroku/internal/clock"
 	"github.com/tricknotes/koroku/internal/config"
 	"github.com/tricknotes/koroku/internal/deploy"
+	"github.com/tricknotes/koroku/internal/drain"
 	"github.com/tricknotes/koroku/internal/runner"
 	"github.com/tricknotes/koroku/internal/secrets"
 	"github.com/tricknotes/koroku/internal/store"
@@ -394,6 +395,7 @@ type backupDeps struct {
 	clock      clock.Clock
 	logger     *slog.Logger
 	controller *appController
+	gate       *drain.Gate
 }
 
 // newBackupService builds the manager and its scheduler. The caller starts
@@ -406,6 +408,7 @@ func newBackupService(ctx context.Context, cfg config.Config, configDir string, 
 		Clock:      deps.clock,
 		Logger:     deps.logger,
 		Recorder:   backupRecorder{store: st},
+		Gate:       deps.gate,
 		Apps:       backupApps(st, deps.controller),
 		System: &backup.System{
 			SnapshotDB: st.VacuumInto,

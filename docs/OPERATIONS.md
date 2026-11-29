@@ -171,7 +171,7 @@ Ubuntu 24.04 の apt が配る restic は 0.16.4（2024 年初めの版）で、
 - アプリのコンテナは Docker デーモンの管理下にあり、`koroku` の control group には入っていない。**`koroku` を止めても再起動しても、アプリは止まらない。**
 - `koroku` の control group にいるのは、`koroku` 自身と、その子プロセス（`docker compose` の `up` / `build` / `pull` / `logs` / `exec`、`git`、`restic`）だけ。
 - `KillMode=mixed` にしている。停止時、SIGTERM は `koroku` だけに届く。`koroku` は実行中のデプロイを `failed (interrupted)` と記録し、子プロセスを自分で止めて終了する。`koroku` の終了後にまだ残っているプロセスがあれば systemd が SIGKILL する。子プロセスが残って次に起動した `koroku` と競合することがない。
-- **デプロイ中に `koroku` を再起動すると**、実行中の `docker compose up` は打ち切られる。すでに作成・起動されたコンテナはそのまま残り、ロールバックは走らない（ARCHITECTURE 7 章）。新旧のコンテナが混ざった状態になりうるので、そのアプリをもう一度デプロイして揃える。**`koroku` の更新と再起動は、デプロイやバックアップが走っていないときに行う。**
+- **デプロイ中に `koroku` を再起動すると**、実行中の `docker compose up` は打ち切られる。すでに作成・起動されたコンテナはそのまま残り、ロールバックは走らない（ARCHITECTURE 7 章）。新旧のコンテナが混ざった状態になりうるので、そのアプリをもう一度デプロイして揃える。**`koroku` の更新は `koroku upgrade`（9 章）、ほかの理由で再起動するときは先に `koroku drain` で、動いている処理が終わるのを待つ。**
 - `TimeoutStopSec=90` は、`koroku` の終了処理（HTTP の停止に最大 10 秒、デプロイワーカーの待ち合わせに最大 45 秒）より長くしてある。
 - `OOMPolicy=continue` は、メモリ不足で子プロセス（`restic` など）が 1 つ kill されたときに、unit 全体を止めさせないため。`koroku` は失敗したコマンドとして記録する。
 
@@ -215,25 +215,39 @@ Ubuntu 24.04 の apt が配る restic は 0.16.4（2024 年初めの版）で、
 
 ## 9. `koroku` の更新
 
-デプロイやバックアップが走っていないことを管理 UI で確かめてから行う（8.4 節）。
+`koroku upgrade` で更新する。動いているデプロイ、コマンド、バックアップ、DB のコピーや復旧が終わるのを待ってから入れ替えて再起動するので、何も中断しない（ARCHITECTURE 10.10）。
 
 ```sh
 # 手元
 bin/dev make build
 scp bin/koroku admin@vps.example.com:koroku.new
 
-# VPS 上
-sudo cp -p /usr/local/bin/koroku /usr/local/bin/koroku.prev   # 戻せるように控える
-sudo install -m 0755 koroku.new /usr/local/bin/koroku
-sudo systemctl restart koroku
-systemctl status koroku --no-pager
-journalctl -u koroku -n 50 --no-pager
+# VPS 上（新しいバイナリで実行する）
+sudo ./koroku.new upgrade ./koroku.new
 ```
 
-- アプリのコンテナは影響を受けない。管理 UI と、開いているライブログの接続が数秒切れる。
-- 新しい版で `config.toml` のキーが増減していないか、同じコミットの `deploy/config.example.toml` と見比べる。知らないキーがあると起動しない。
-- `koroku.service` や Caddy の drop-in など `deploy/` の中身も変わった更新では、`deploy/` も送って `sudo ./deploy/provision.sh --skip-upgrade ./koroku.new` を実行する。変わったファイルだけを入れ替え、`koroku` を再起動する。
-- 戻すときは `koroku.prev` を同じ手順で置き直す。ただし、新しい版が DB のマイグレーションを適用したあとは、古い版が動く保証はない。
+`koroku upgrade` がすること:
+
+1. 新しいバイナリがこのホストで動き、今の `config.toml` を読めることを確かめる（知らないキーがあると起動しないため）。通らなければ何も変えずに終わる。
+2. 動いている `koroku` に新しい処理を始めさせず、動いている処理が終わるのを待つ。待っている処理は 5 秒ごとに表示される。上限はない。**Ctrl-C で取り消せる**（新しい処理がまた始まり、何も入れ替えない）。待っている間に届いたデプロイ（push での自動デプロイを含む）は積まれ、再起動のあとに動く。管理 UI のほかの操作は「koroku の更新のため、新しい処理を止めています」で断られる。
+3. 今のバイナリを `/usr/local/bin/koroku.prev` に控えて、新しいものに置き換える。
+4. `systemctl restart koroku` して、新しい版が応答するまで最長 60 秒待つ。
+
+- アプリのコンテナは影響を受けない。再起動の数秒の間、管理 UI、Webhook、アクセスを保護したアプリ、休止中のアプリへのリクエストは、Caddy が最長 10 秒待たせてから届ける。開いているライブログの接続は 1 回切れる。
+- 待っている間と再起動の間に予定されていた定期タスクと日次のバックアップは、あとから実行しない（10.3 節）。予定の時刻を外して行う。
+- 新しい版が応答しなければ、`journalctl -u koroku` の見方と、`koroku.prev` に戻すコマンドを表示して終わる。自動では戻さない。新しい版が DB のマイグレーションを適用したあとは、古い版が動く保証がないため。
+- **制御ソケットのない版から上げる最初の 1 回**は、動いている `koroku` が待ち合わせに応えられない。`sudo ./koroku.new upgrade -no-drain ./koroku.new` で、待たずに入れ替える。管理 UI でデプロイやバックアップが走っていないことを確かめてから行う。
+- `koroku.service` や Caddy の drop-in など `deploy/` の中身も変わった更新では、`deploy/` も送って `sudo ./deploy/provision.sh --skip-upgrade ./koroku.new` を実行する。変わったファイルだけを入れ替え、`koroku drain` で待ってから `koroku` を再起動する。
+
+### 9.1 `koroku drain`
+
+`koroku` の再起動を伴うほかの作業（Docker と Caddy の更新、ホストの再起動）の前にも、同じ待ち合わせだけを使える。
+
+```sh
+sudo koroku drain           # 動いている処理が終わると戻る。新しい処理は止めたまま
+# ……作業……
+sudo koroku drain -cancel   # 再起動しなかったときは取り消す（再起動すれば解ける）
+```
 
 ## 10. 日常の保守
 
@@ -241,20 +255,22 @@ journalctl -u koroku -n 50 --no-pager
 
 | 更新するもの | 手順 | アプリへの影響 |
 | --- | --- | --- |
-| `koroku` | 9 章（`provision.sh` は要らない） | なし。デプロイやバックアップが走っていないときに行う |
+| `koroku` | `koroku upgrade`（9 章。`provision.sh` は要らない） | なし。動いている処理が終わるのを待ってから再起動する |
 | OS のパッケージ | 月に一度ほど `sudo ./deploy/provision.sh ./koroku`（または `sudo apt update && sudo apt full-upgrade`）。Docker と Caddy は固定してあるので上がらない | なし |
 | Docker と Caddy | 下の手順で、決めた時間に | Docker のパッチ版ではなし。Caddy は接続が 1 回切れる |
 | カーネル | 再起動 | 全体が 1 分ほど止まる |
 
 - **Ubuntu の `unattended-upgrades`** が入れるのはセキュリティ更新だけで、Docker と Caddy のリポジトリは対象外。
-- **Docker と Caddy の更新**: アクセスの少ない時間に、デプロイやバックアップが走っていないことを確かめて行う。
+- **Docker と Caddy の更新**: アクセスの少ない時間に行う。
   1. 上がる版を見る: `apt list --upgradable 2>/dev/null | grep -E '^(docker|containerd|caddy)'`
-  2. `sudo ./deploy/provision.sh --upgrade-runtime ./koroku`
+  2. `sudo koroku drain`（Docker が止まっている間の koroku の操作が失敗しないように、動いている処理を終わらせる）
+  3. `sudo ./deploy/provision.sh --upgrade-runtime ./koroku`
+  4. `sudo koroku drain -cancel`（スクリプトが `koroku` を再起動していれば要らない）
   - Docker がパッチ版の更新（`29.10.0` → `29.10.1` のように最後の数字だけ）なら、コンテナは動き続ける。マイナー版をまたぐ（`29.9` → `29.10`）ときは、スクリプトが「コンテナが再起動しうる」と知らせる。Docker の文書は、その場合の live-restore を保証していない。
   - デーモンが止まっている数秒の間は、コンテナどうしの名前解決ができない。DB への新しい接続に失敗するアプリがありうる。
   - Caddy が更新されると、パッケージが Caddy を再起動する。処理中のリクエストと WebSocket・SSE の接続が 1 回切れ、経路は `--resume` ですぐ戻る（8.3 節）。
   - live-restore が効いていないホスト（設定を入れる前のまま）では、Docker を上げずに止まる。先に `--upgrade-runtime` なしで実行して設定を入れる。
-- **再起動**: カーネル更新のあとは `sudo systemctl reboot`。起動後に `systemctl is-active docker caddy koroku` と管理 UI を確かめる。
+- **再起動**: カーネル更新のあとは `sudo koroku drain` で動いている処理を終わらせてから `sudo systemctl reboot`。起動後に `systemctl is-active docker caddy koroku` と管理 UI を確かめる。
 - **状態の確認**: `systemctl status koroku caddy docker`、`journalctl -u koroku -f`、`sudo ufw status verbose`、`swapon --show`、`df -h /var/lib`。
 
 ### 10.1 アプリのコンテナで対話的にコマンドを実行する
@@ -291,7 +307,7 @@ sudo koroku run blog db psql -U postgres app < dump.sql   # 端末でない入�
 
 - 予定の時刻は `config.toml` の `timezone`（既定 `Asia/Tokyo`）で読む。ホストの OS のタイムゾーンには依らない。
 - 全アプリで 1 件ずつ順に実行する。同じ時刻に重なった予定は待ち行列で順番を待つ。
-- `koroku` が止まっていた（更新や再起動の）間の予定は、あとから実行しない。決まった時刻の更新を避けたいときは、予定の時刻を外して `systemctl restart koroku` する。
+- `koroku` が止まっていた（更新や再起動の）間と、`koroku drain` で待っていた間の予定は、あとから実行しない。決まった時刻の更新を避けたいときは、予定の時刻を外して `koroku upgrade` する。
 - 実行は実行履歴に「定期」として残る。見送った予定（アプリが停止中、前の回が実行中、デプロイなどが 10 分以上続いた、実行の前の検査に通らない）は、タスクの行に直近の 1 件が出る。`journalctl -u koroku` には `scheduled task started` / `scheduled task skipped` が毎回出る。
 - 実行の途中で `koroku` が再起動すると、その実行は `interrupted` で失敗になる。休止中のアプリなら、起動時に依存先を止め直す。
 
@@ -434,7 +450,7 @@ curl -sSL "<heroku pg:backups:url の出力>" | sudo docker exec -i koroku-<slug
 | シェルの構文と静的検査 | 使い捨ての `ubuntu:24.04` コンテナで `bash -n` と `shellcheck`（0.9.0） | 指摘なし |
 | unit ファイル | `systemd-analyze verify`（systemd 255）。`koroku.service` と、パッケージの `caddy.service` に drop-in を重ねたもの | 警告なし |
 | Caddy の初期設定 | `caddy validate`（Caddy 2.11.9） | `Valid configuration` |
-| スクリプトの通し実行 | `deploy/test/dry-run.sh`。使い捨ての `ubuntu:24.04`（24.04.5）と `ubuntu:26.04`（26.04.1）のコンテナで、それぞれ 7 回続けて実行（4 回目は drop-in が古いホスト、5 回目は live-restore のない Docker が動いているホスト、6 回目は Docker と Caddy を固定していないホストの再実行、7 回目は `--upgrade-runtime`） | 24.04 は 63 項目、26.04 は 62 項目（apt の restic が古いことの確認は 24.04 だけ）すべて成功 |
+| スクリプトの通し実行 | `deploy/test/dry-run.sh`。使い捨ての `ubuntu:24.04`（24.04.5）と `ubuntu:26.04`（26.04.1）のコンテナで、それぞれ 8 回続けて実行（4 回目は drop-in が古いホスト、5 回目は live-restore のない Docker が動いているホスト、6 回目は Docker と Caddy を固定していないホストの再実行、7 回目は `--upgrade-runtime`、8 回目は `koroku` が動いているホストでのバイナリの入れ替え） | 24.04 は 67 項目、26.04 は 66 項目（apt の restic が古いことの確認は 24.04 だけ）すべて成功 |
 
 通し実行で確かめたこと:
 
@@ -449,6 +465,7 @@ curl -sSL "<heroku pg:backups:url の出力>" | sudo docker exec -i koroku-<slug
 - root に鍵がない 1 回目は パスワードログインの設定に触れず、鍵を置いた 2 回目に drop-in を入れて reload し、3 回目は reload しない。
 - `daemon.json` に live-restore と userland proxy の設定が入る。それがない `daemon.json` で Docker が動いているホストで再実行すると、Docker を reload してから再起動する。
 - Docker と Caddy のパッケージが固定される。固定のない古い版のホストで再実行しても `full-upgrade` がそれを上げず、`--upgrade-runtime` で上がって固定し直される。`--skip-upgrade` との併用は断る。
+- `koroku` が動いているホストでバイナリが変わると、`koroku drain` で待ってから再起動し、新しい `koroku` が応答する。
 - Docker のデーモンが実際に live-restore と userland proxy をどう扱うかは、入れ子の Docker で別に確かめた（ARCHITECTURE 10.10）。
 
 コンテナには systemd もカーネルも本物のネットワークもないので、zswap はその場では反映できず（「zswap がない」と知らせる経路を通る）、`systemctl`、`swapon`、`ufw`、`sshd`、`docker info` は呼び出しを記録するだけの代役に差し替えている。つまり、これらが実際に何をするかは確かめていない。
@@ -462,6 +479,7 @@ curl -sSL "<heroku pg:backups:url の出力>" | sudo docker exec -i koroku-<slug
 - [ ] **スクリプトの通し実行**: 事業者の Ubuntu 24.04 と 26.04 のイメージで最後まで通るか。特に、初回起動直後の `unattended-upgrades` と apt のロックが競合したときの待ち合わせ、`full-upgrade` 中に対話プロンプトで止まらないこと。
 - [ ] **カーネル更新**: `REBOOT REQUIRED` が表示されるか。再起動後に Docker、Caddy、`koroku`、アプリのコンテナ、swap が自動で戻るか。
 - [ ] **`koroku.service`**: systemd の下で起動するか。hardening を付けた状態で、`docker compose` の `build` / `pull` / `up` / `logs` / `exec`、`git fetch`、`restic` の `backup` / `restore`（volume への書き戻しを含む）が通るか。
+- [ ] **`koroku upgrade`**: systemd の下で、デプロイとタスクが走っている間に実行すると、それが終わってから入れ替わり、新しい版が応答すること。再起動の間に送った Webhook（GitHub の再配送）と、保護したアプリへのリクエストが、Caddy の保留で届くこと。`provision.sh` が `koroku` を再起動する前に `koroku drain` で待つこと（使い捨てのコンテナでは確かめてある）。
 - [ ] **停止動作**: デプロイ中に `systemctl restart koroku` したとき、8.4 節のとおりになるか（デプロイは `failed (interrupted)`、子プロセスは残らない、アプリのコンテナは動き続ける）。
 - [ ] **Caddy の drop-in**: パッケージ導入時の最初の起動が drop-in を使うか（使っていなければスクリプトが再起動する）。`Type=notify` と `--resume` の組み合わせ、Caddy のパッケージ更新時や再起動後に経路が戻ること。
 - [ ] **ufw**: 有効化しても実行中の SSH セッションが切れないこと。Docker の iptables ルールと共存し、コンテナからの外向き通信とイメージのビルドができること。アプリのポート（`127.0.0.1` に bind）が外から届かないこと（受け入れシナリオ 4）。

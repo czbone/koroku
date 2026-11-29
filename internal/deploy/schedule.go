@@ -250,7 +250,7 @@ func (s *TaskScheduler) attempt(ctx context.Context, run queuedRun) bool {
 		Scheduled: true, DueAt: run.due,
 	})
 	switch {
-	case errors.Is(err, ErrBusy):
+	case errors.Is(err, ErrBusy), errors.Is(err, ErrDraining):
 		if s.engine.opts.Clock.Now().Sub(run.due) < s.busyWait() {
 			return false
 		}

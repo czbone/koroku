@@ -197,7 +197,7 @@ func (t *Tracker) Check(ctx context.Context) {
 		}
 		err := t.Sleeper.Sleep(ctx, app)
 		switch {
-		case errors.Is(err, deploy.ErrBusy):
+		case errors.Is(err, deploy.ErrBusy), errors.Is(err, deploy.ErrDraining):
 			t.logger().Debug("not putting a busy app to sleep", "app", app.Slug)
 		case err != nil:
 			t.logger().Error("putting an idle app to sleep failed", "app", app.Slug, "error", err)

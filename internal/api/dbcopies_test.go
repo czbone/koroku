@@ -168,6 +168,7 @@ func TestStartDBCopyRefusals(t *testing.T) {
 		{deploy.ErrNoLoadHook, http.StatusUnprocessableEntity, "target_load_hook_missing"},
 		{deploy.ErrBackupsNotConfigured, http.StatusServiceUnavailable, "not_configured"},
 		{fmt.Errorf("wrapped: %w", deploy.ErrBusy), http.StatusConflict, "busy"},
+		{deploy.ErrDraining, http.StatusServiceUnavailable, "draining"},
 		{errors.New("docker: secret-detail"), http.StatusInternalServerError, "internal"},
 	}
 	for _, tc := range engineErrors {

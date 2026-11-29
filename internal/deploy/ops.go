@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tricknotes/koroku/internal/compose"
+	"github.com/tricknotes/koroku/internal/drain"
 	"github.com/tricknotes/koroku/internal/runner"
 	"github.com/tricknotes/koroku/internal/secrets"
 	"github.com/tricknotes/koroku/internal/store"
@@ -28,6 +29,9 @@ var (
 	// ErrNotDeployed is returned when an app has no successful deployment
 	// to start.
 	ErrNotDeployed = errors.New("the app has not been deployed yet")
+	// ErrDraining is returned for an operation that does not start because
+	// koroku drains for an update (ARCHITECTURE 10.10).
+	ErrDraining = drain.ErrDraining
 )
 
 // opTimeout bounds the operations that stop containers: stop, restart,
@@ -64,23 +68,30 @@ func (l *appLocks) get(appID int64) *sync.Mutex {
 	return m
 }
 
-// beginOp reserves the app for a manual operation. It fails with ErrBusy
-// when a deployment is queued or running, or another operation holds the app.
-func (e *Engine) beginOp(ctx context.Context, app store.App) (release func(), err error) {
+// beginOp reserves the app for a manual operation, what (as "stop"), until
+// release is called. It fails with ErrBusy when a deployment is queued or
+// running, or another operation holds the app, and with ErrDraining while
+// koroku drains for an update.
+func (e *Engine) beginOp(ctx context.Context, app store.App, what string) (release func(), err error) {
+	done, err := e.opts.Gate.Begin(app.Slug + ": " + what)
+	if err != nil {
+		return nil, err
+	}
 	lock := e.locks.get(app.ID)
 	if !lock.TryLock() {
+		done()
 		return nil, ErrBusy
 	}
 	active, err := e.opts.Store.HasActiveDeployment(ctx, app.ID)
+	if err == nil && active {
+		err = ErrBusy
+	}
 	if err != nil {
 		lock.Unlock()
+		done()
 		return nil, err
 	}
-	if active {
-		lock.Unlock()
-		return nil, ErrBusy
-	}
-	return lock.Unlock, nil
+	return func() { lock.Unlock(); done() }, nil
 }
 
 // currentInvocation returns the compose call for the app's current release,
@@ -143,7 +154,7 @@ func (e *Engine) syncRoutes(ctx context.Context, reason string) {
 // Stop stops the app's containers and marks it stopped. Its hostnames then
 // answer with the fixed 503 page.
 func (e *Engine) Stop(ctx context.Context, app store.App) error {
-	release, err := e.beginOp(ctx, app)
+	release, err := e.beginOp(ctx, app, "stop")
 	if err != nil {
 		return err
 	}
@@ -162,7 +173,7 @@ func (e *Engine) Stop(ctx context.Context, app store.App) error {
 
 // Start brings the app's current release up and marks it running.
 func (e *Engine) Start(ctx context.Context, app store.App) error {
-	release, err := e.beginOp(ctx, app)
+	release, err := e.beginOp(ctx, app, "start")
 	if err != nil {
 		return err
 	}
@@ -230,7 +241,7 @@ func (e *Engine) Restart(ctx context.Context, app store.App) error {
 	if app.DesiredState != store.DesiredRunning {
 		return e.Start(ctx, app)
 	}
-	release, err := e.beginOp(ctx, app)
+	release, err := e.beginOp(ctx, app, "restart")
 	if err != nil {
 		return err
 	}
@@ -254,7 +265,7 @@ func (e *Engine) Restart(ctx context.Context, app store.App) error {
 // Delete removes the app: containers, networks, optionally named volumes,
 // the images built for its releases, its files and its database rows.
 func (e *Engine) Delete(ctx context.Context, app store.App, removeVolumes bool) error {
-	release, err := e.beginOp(ctx, app)
+	release, err := e.beginOp(ctx, app, "delete")
 	if err != nil {
 		return err
 	}

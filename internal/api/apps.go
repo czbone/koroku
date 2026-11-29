@@ -17,6 +17,7 @@ import (
 
 	"github.com/tricknotes/koroku/internal/caddy"
 	"github.com/tricknotes/koroku/internal/compose"
+	"github.com/tricknotes/koroku/internal/drain"
 	"github.com/tricknotes/koroku/internal/envreq"
 	"github.com/tricknotes/koroku/internal/gitrepo"
 	"github.com/tricknotes/koroku/internal/store"
@@ -696,6 +697,13 @@ func writeValidationError(w http.ResponseWriter, errs fieldErrors) {
 }
 
 func (s *Server) internalError(w http.ResponseWriter, r *http.Request, err error) {
+	// Work refused while koroku drains for an update reaches here from
+	// every handler that starts some (ARCHITECTURE 10.10).
+	if errors.Is(err, drain.ErrDraining) {
+		writeError(w, http.StatusServiceUnavailable, "draining",
+			"koroku is about to restart for an update; try again once it is back")
+		return
+	}
 	s.log.Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err)
 	writeError(w, http.StatusInternalServerError, "internal", "internal server error")
 }

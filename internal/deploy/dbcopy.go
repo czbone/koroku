@@ -152,7 +152,7 @@ func (e *Engine) StartCopy(ctx context.Context, req CopyRequest) (store.DBCopy, 
 		return store.DBCopy{}, fmt.Errorf("unknown copy source kind %q", req.Kind)
 	}
 
-	release, err := e.beginOp(ctx, dst)
+	release, err := e.beginOp(ctx, dst, "database copy")
 	if err != nil {
 		return store.DBCopy{}, err
 	}
@@ -160,7 +160,7 @@ func (e *Engine) StartCopy(ctx context.Context, req CopyRequest) (store.DBCopy, 
 	if req.Kind == store.CopySourceLive {
 		// The dump runs in the source's containers: no deployment may
 		// replace them meanwhile.
-		releaseSource, err := e.beginOp(ctx, src)
+		releaseSource, err := e.beginOp(ctx, src, "source of a database copy")
 		if err != nil {
 			release()
 			return store.DBCopy{}, err

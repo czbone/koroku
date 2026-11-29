@@ -37,8 +37,8 @@ func (h *harness) taskRuns(app store.App) []store.TaskRun {
 	return runs
 }
 
-// drain runs the scheduler's queue until nothing more can run.
-func drain(s *TaskScheduler) {
+// runQueue runs the scheduler's queue until nothing more can run.
+func runQueue(s *TaskScheduler) {
 	for s.step(context.Background()) {
 	}
 }
@@ -54,20 +54,20 @@ func TestSchedulerRunsATaskAtItsTimeOnly(t *testing.T) {
 	// The time when koroku starts counting is not a run, even when it
 	// matches the schedule (03:00): nothing is made up for.
 	s.tick(ctx)
-	drain(s)
+	runQueue(s)
 	if runs := h.taskRuns(app); len(runs) != 0 {
 		t.Fatalf("runs before the first time = %+v", runs)
 	}
 	h.clock.Advance(4 * time.Minute)
 	s.tick(ctx)
-	drain(s)
+	runQueue(s)
 	if runs := h.taskRuns(app); len(runs) != 0 {
 		t.Fatalf("runs before 03:05 = %+v", runs)
 	}
 
 	h.clock.Advance(time.Minute + 10*time.Second)
 	s.tick(ctx)
-	drain(s)
+	runQueue(s)
 	runs := h.taskRuns(app)
 	if len(runs) != 1 {
 		t.Fatalf("runs = %+v", runs)
@@ -88,10 +88,10 @@ func TestSchedulerRunsATaskAtItsTimeOnly(t *testing.T) {
 	// Polling again within the same minute does not run it twice, and a
 	// long gap (koroku suspended) runs it once, not once per missed time.
 	s.tick(ctx)
-	drain(s)
+	runQueue(s)
 	h.clock.Advance(time.Hour)
 	s.tick(ctx)
-	drain(s)
+	runQueue(s)
 	if runs := h.taskRuns(app); len(runs) != 2 {
 		t.Fatalf("runs after a gap = %d", len(runs))
 	}
@@ -109,13 +109,13 @@ func TestSchedulerCountsAChangedScheduleFromTheChange(t *testing.T) {
 	h.setTasks(app, changed)
 	// 03:04 is the new time, but the schedule was only seen at 03:04.
 	s.tick(ctx)
-	drain(s)
+	runQueue(s)
 	if runs := h.taskRuns(app); len(runs) != 0 {
 		t.Fatalf("runs = %+v", runs)
 	}
 	h.clock.Advance(time.Hour)
 	s.tick(ctx)
-	drain(s)
+	runQueue(s)
 	if runs := h.taskRuns(app); len(runs) != 1 {
 		t.Fatalf("runs after 04:04 = %+v", runs)
 	}
@@ -138,7 +138,7 @@ func TestScheduledRunOfASleepingAppStartsOnlyTheDependencies(t *testing.T) {
 	s.tick(context.Background())
 	h.clock.Advance(5 * time.Minute)
 	s.tick(context.Background())
-	drain(s)
+	runQueue(s)
 
 	runs := h.taskRuns(app)
 	if len(runs) != 1 || runs[0].Status != store.StatusSucceeded {
@@ -179,7 +179,7 @@ func TestScheduledRunOfASleepingAppWithoutDependencies(t *testing.T) {
 	s.tick(context.Background())
 	h.clock.Advance(5 * time.Minute)
 	s.tick(context.Background())
-	drain(s)
+	runQueue(s)
 	if calls := h.dockerCalls(); !slices.Equal(calls, []string{"config", "run"}) {
 		t.Errorf("nothing is started for a service without dependencies: %v", calls)
 	}
@@ -210,7 +210,7 @@ func TestScheduledRunFailsWhenTheDependenciesDoNotStart(t *testing.T) {
 	s.tick(context.Background())
 	h.clock.Advance(5 * time.Minute)
 	s.tick(context.Background())
-	drain(s)
+	runQueue(s)
 	runs := h.taskRuns(app)
 	if len(runs) != 1 || runs[0].Status != store.StatusFailed || runs[0].ExitCode != nil ||
 		!strings.Contains(runs[0].Error, "start db of the sleeping app") {
@@ -234,7 +234,7 @@ func TestSchedulerSkipsStoppedAndUndeployedApps(t *testing.T) {
 	s.tick(context.Background())
 	h.clock.Advance(5 * time.Minute)
 	s.tick(context.Background())
-	drain(s)
+	runQueue(s)
 	if runs := h.taskRuns(app); len(runs) != 0 {
 		t.Fatalf("a stopped app ran %+v", runs)
 	}
@@ -269,7 +269,7 @@ func TestSchedulerSkipsATimeWhileThePreviousRunGoesOn(t *testing.T) {
 	stepped := make(chan struct{})
 	go func() {
 		defer close(stepped)
-		drain(s)
+		runQueue(s)
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for len(h.taskRuns(app)) == 0 && time.Now().Before(deadline) {
@@ -297,7 +297,7 @@ func TestSchedulerWaitsForABusyAppThenSkips(t *testing.T) {
 	other = h.reload("shop")
 	h.setTasks(app, nightly)
 	h.setTasks(other, nightly)
-	release, err := h.engine.beginOp(context.Background(), app)
+	release, err := h.engine.beginOp(context.Background(), app, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +307,7 @@ func TestSchedulerWaitsForABusyAppThenSkips(t *testing.T) {
 	h.clock.Advance(5 * time.Minute)
 	s.tick(ctx)
 	// blog is busy: shop, queued behind it, runs first.
-	drain(s)
+	runQueue(s)
 	if runs := h.taskRuns(other); len(runs) != 1 {
 		t.Fatalf("shop runs = %+v", runs)
 	}
@@ -319,7 +319,7 @@ func TestSchedulerWaitsForABusyAppThenSkips(t *testing.T) {
 	}
 	// Still busy ten minutes after its time: skipped.
 	h.clock.Advance(TaskBusyWait)
-	drain(s)
+	runQueue(s)
 	release()
 	if got := h.task(app, "nightly"); got.LastSkipReason != store.TaskSkipBusy {
 		t.Errorf("task = %+v", got)
@@ -379,7 +379,7 @@ func TestSchedulerSkipsARunThatCannotStart(t *testing.T) {
 	s.tick(context.Background())
 	h.clock.Advance(5 * time.Minute)
 	s.tick(context.Background())
-	drain(s)
+	runQueue(s)
 	got := h.task(app, "nightly")
 	if got.LastSkipReason != store.TaskSkipError || !strings.Contains(got.LastSkipDetail, `service "missing"`) {
 		t.Errorf("task = %+v", got)
