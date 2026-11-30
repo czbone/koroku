@@ -24,7 +24,7 @@ FROM node:26-slim AS node
 
 FROM golang:1.27 AS go
 
-ARG RESTIC_VERSION=0.19.1
+ARG RESTIC_VERSION=0.20.0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -66,7 +66,7 @@ ENV PATH=/cache/go/bin:$PATH
 
 FROM go AS full
 
-ARG PNPM_VERSION=12.21.0
+ARG PNPM_VERSION=12.23.0
 
 # fonts-noto-cjk gives Chromium glyphs for Japanese text, so screenshots of
 # the management UI taken in this image are readable.

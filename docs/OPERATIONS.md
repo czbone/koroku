@@ -53,7 +53,7 @@ sudo ./deploy/provision.sh ./koroku
 | 6 | 導入済みの Docker と Caddy のパッケージを固定（`apt-mark hold`）してから、`apt-get full-upgrade`（カーネルを含む） |
 | 7 | Docker Engine と Compose プラグイン。Compose が 2.30 未満なら止まる。`daemon.json` の読み直せない設定が変わっていれば、live-restore が効いていることを確かめてから Docker を再起動する |
 | 8 | Caddy。2.8 未満なら止まる。アクセスログ用の `/var/log/caddy/apps`（`caddy` 所有、0750）を作る。Docker と Caddy のパッケージを固定する |
-| 9 | restic 0.19.1（公式リリースのバイナリ、SHA-256 を照合）を `/usr/local/bin/restic` に置く |
+| 9 | restic 0.20.0（公式リリースのバイナリ、SHA-256 を照合）を `/usr/local/bin/restic` に置く |
 | 10 | 2GB の swap ファイル `/swapfile` と `/etc/fstab` への登録。有効な swap が合計 2GB 以上あれば何もしない。続けて zswap を有効にする（`/etc/tmpfiles.d/koroku-zswap.conf` に置き、その場でも反映する） |
 | 11 | `/etc/koroku` と `/var/lib/koroku`（どちらも 0700）、`/etc/koroku/config.toml`（なければ例から作成、0600）、`/usr/local/bin/koroku`、`koroku.service` |
 | 12 | ufw で 22（と sshd の待受ポート）、80、443 の TCP を許可して有効化 |
@@ -454,7 +454,7 @@ curl -sSL "<heroku pg:backups:url の出力>" | sudo docker exec -i koroku-<slug
 
 通し実行で確かめたこと:
 
-- Docker、Caddy の apt リポジトリが 24.04（noble）と 26.04（resolute）の両方で解決でき、どちらでも Docker 29.10.0、Compose 5.8.0、Caddy 2.11.9 が入り、版の確認を通る。restic 0.19.1 はチェックサムが一致する。24.04 の Ubuntu 自身の apt が配るのは Caddy 2.6.2、restic 0.16.4。26.04 の apt の restic は 0.18.1。
+- Docker、Caddy の apt リポジトリが 24.04（noble）と 26.04（resolute）の両方で解決でき、どちらでも Docker 29.10.1、Compose 5.8.1、Caddy 2.11.9 が入り、版の確認を通る。restic 0.20.0 はチェックサムが一致する。24.04 の Ubuntu 自身の apt が配るのは Caddy 2.6.2、restic 0.16.4。26.04 の apt の restic は 0.18.1。
 - 既存の `daemon.json`（無関係な設定と別のログオプション入り）に合成され、元の設定が残る。壊れた `daemon.json` は上書きせずに止まる。
 - 2 回目、3 回目の実行で、管理対象のファイル、鍵、権限が 1 バイトも変わらない。Docker と Caddy を再起動しない。swap と ufw を二重に有効化しない。
 - Caddy の drop-in が古い（`GOGC` の行がない）ホストで再実行すると、drop-in を入れ替えて Caddy を再起動し、投入済みの設定で戻る。
@@ -499,5 +499,5 @@ curl -sSL "<heroku pg:backups:url の出力>" | sudo docker exec -i koroku-<slug
 - [ ] **`koroku check`**: 実際の DNS、Let's Encrypt（staging と本番）、GitHub、オブジェクトストレージに対して、各項目が期待どおりの結果になること。
 - [ ] **SSH のポート検出**: `sshd -T` が待受ポートを返すこと（22 番以外にしている場合）。
 - [ ] **`bin/dev make build` のバイナリ**: 通し実行で使ったのは、フロントエンドを含めずにビルドしたバイナリ。
-- [ ] **restic 0.19.1 とバックアップ機能の組み合わせ**: バックアップの実装が入ってから、実際のオブジェクトストレージのバケットで `backup`、`restore <snapshot>:<subpath>`、`forget --prune`、`check` を確かめる。
+- [ ] **restic 0.20.0 とバックアップ機能の組み合わせ**: バックアップの実装が入ってから、実際のオブジェクトストレージのバケットで `backup`、`restore <snapshot>:<subpath>`、`forget --prune`、`check` を確かめる。
 - [ ] **復旧手順（11 章）**: `koroku restore-system` は、S3 互換サーバー（MinIO）と本物の restic を使った結合テストで「バックアップ → 別ディレクトリを新ホストに見立てて復元 → 復元した DB にアプリが入っている」まで確認した。実際のオブジェクトストレージと、新しい VPS での一連の手順（再デプロイ、volume のリストア、DNS の切り替え）は未確認。
