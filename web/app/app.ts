@@ -5,6 +5,7 @@ import loadInitializers from 'ember-load-initializers';
 import config from 'koroku-console/config/environment';
 import { importSync, isDevelopingApp, macroCondition } from '@embroider/macros';
 import setupInspector from '@embroider/legacy-inspector-support/ember-source-4.12';
+import { markRouteCodeFailures } from './utils/route-code';
 
 // Stylesheets, in cascade order. Later files may override earlier ones.
 import './styles/tokens.css';
@@ -31,6 +32,8 @@ import './styles/system.css';
 import './styles/security.css';
 import './styles/members.css';
 import './styles/new-app.css';
+
+markRouteCodeFailures();
 
 if (macroCondition(isDevelopingApp())) {
   importSync('./deprecation-workflow');

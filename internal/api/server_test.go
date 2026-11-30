@@ -168,6 +168,12 @@ func TestSPAServing(t *testing.T) {
 			t.Errorf("Cache-Control = %q", cc)
 		}
 	})
+	t.Run("asset of another build is not found", func(t *testing.T) {
+		rec := do(t, h, http.MethodGet, "/assets/route-app-old.js")
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "<title>console</title>") {
+			t.Errorf("status = %d, body = %q", rec.Code, rec.Body)
+		}
+	})
 	t.Run("plain file", func(t *testing.T) {
 		rec := do(t, h, http.MethodGet, "/robots.txt")
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Disallow") {

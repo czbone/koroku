@@ -490,6 +490,13 @@ func (s *Server) spaHandler() http.Handler {
 				files.ServeHTTP(w, r)
 				return
 			}
+			if strings.HasPrefix(name, "assets/") {
+				// A page loaded before koroku was updated asks for the
+				// files of the build it came from. The page tells a missing
+				// file from a script only by the status.
+				http.NotFound(w, r)
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")

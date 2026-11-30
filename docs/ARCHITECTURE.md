@@ -108,6 +108,7 @@ koroku は、3〜5 個の Docker Compose アプリを、VPS 1 台の上で GitHu
 
 - Go: 標準 `net/http`、`database/sql`、SQL マイグレーションは埋め込みファイルを起動時に適用。フレームワークは使わない。
 - Ember: TypeScript。API は JSON の REST、ログは SSE（`EventSource`）で受ける。
+- 管理 UI の配信: ビルドは、ログイン・アプリ一覧と全画面に共通する部分を最初に読むファイルにまとめ、それ以外の画面（アプリ詳細とその各タブ、アプリの作成、システムの各画面、セキュリティ）のコードをルートごとのファイルに分けて、その画面を初めて開くときに読ませる。ファイル名は内容のハッシュを含むので、`/assets/` 以下は長くキャッシュさせ、`index.html` は毎回確かめさせる。`koroku` が埋め込むのはビルド 1 つ分だけなので、`koroku` の更新より前に開いたページは、もうないファイルを求めることがある。`/assets/` の存在しないパスには `index.html` ではなく 404 を返し（ページがスクリプトの欠落を見分けられるのは状態コードだけ）、ページは向かっていた画面の URL で読み込み直して、いまのビルドに入れ替わる。
 - リポジトリ: `cmd/koroku`、`internal/`（`api`、`deploy`、`compose`、`caddy`、`routing`、`github`、`domains`、`logs`、`backup`、`idle`、`review`、`store`、`runner`、`preflight` など）、`web/`（Ember）、`deploy/`（プロビジョニング）。
 
 ## 5. GitHub 連携
