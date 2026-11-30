@@ -2153,12 +2153,16 @@ async function sendFile(response, file, headers = {}) {
   response.end(content);
 }
 
-/** The built app; any path that is not a file gets index.html (SPA). */
+/** The built app; any path that is not a file gets index.html (SPA),
+ * except under /assets/, where koroku answers 404 as well. */
 async function handleStatic(response, url) {
   const file = resolve(join(DIST, decodeURIComponent(url.pathname)));
   const inside = file === DIST || file.startsWith(DIST + sep);
   if (inside && (await stat(file).catch(() => null))?.isFile()) {
     return sendFile(response, file);
+  }
+  if (url.pathname.startsWith('/assets/')) {
+    throw new HttpError(404, 'not_found');
   }
 
   let html;

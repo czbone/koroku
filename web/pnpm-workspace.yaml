@@ -1,3 +1,5 @@
+minimumReleaseAgeExclude:
+  - "@embroider/router@4.0.1"
 # Security fixes for transitive build-time dependencies whose parents pin a
 # vulnerable range (the Ember toolchain: ember-cli, broccoli, testem). Each
 # entry only replaces the vulnerable versions; drop it once no package in the
