@@ -142,36 +142,34 @@ func newEnv(t *testing.T) *env {
 // portSpan is how many host ports each test environment may hand out.
 const portSpan = 50
 
-// Host port ranges are taken from below the kernel's ephemeral range (the
+// Host ports are taken from below the kernel's ephemeral range (the
 // default Linux one starts at 32768). Ports in that range are handed out to
 // outgoing connections (image pulls, the GitHub fake, Caddy's admin port),
-// so a range there could be taken by one of them between the check and the
+// so a port there could be taken by one of them between the check and the
 // deployment ("address already in use").
 const (
 	portRegionStart = 21000
 	portRegionEnd   = 32000
 )
 
-// reservedPorts holds the host port ranges of the environments of this
-// process. The tests run in parallel, and each engine only knows the ports
-// in its own database, so two environments must never share a range.
+// reservedPorts holds the host ports handed out in this process, as ranges.
+// The tests run in parallel, and each engine only knows the ports in its own
+// database, so two tests must never be given the same port.
 var reservedPorts struct {
 	sync.Mutex
 	ranges [][2]int
 }
 
-// portRange returns a range of host ports whose ports are all free now and
-// that does not overlap the range of any other environment of this process.
-// The start is random so that test processes running at the same time
-// rarely try the same range.
-func portRange(t *testing.T) (start, end int) {
+// reservePorts reserves the first range pick offers whose ports are all free
+// now and that does not overlap a range reserved earlier in this process.
+// pick is expected to choose at random, so that test processes running at
+// the same time rarely try the same ports.
+func reservePorts(t *testing.T, pick func() (start, end int)) (start, end int) {
 	t.Helper()
 	reservedPorts.Lock()
 	defer reservedPorts.Unlock()
-	blocks := (portRegionEnd - portRegionStart) / (portSpan + 1)
 	for range 200 {
-		start = portRegionStart + mathrand.IntN(blocks)*(portSpan+1)
-		end = start + portSpan
+		start, end = pick()
 		if slices.ContainsFunc(reservedPorts.ranges, func(r [2]int) bool { return start <= r[1] && r[0] <= end }) {
 			continue
 		}
@@ -181,8 +179,30 @@ func portRange(t *testing.T) (start, end int) {
 		reservedPorts.ranges = append(reservedPorts.ranges, [2]int{start, end})
 		return start, end
 	}
-	t.Fatal("no free host port range that does not overlap another environment")
+	t.Fatal("no free host ports that do not overlap the ports of another test")
 	return 0, 0
+}
+
+// portRange returns a range of host ports for the apps of one test
+// environment.
+func portRange(t *testing.T) (start, end int) {
+	t.Helper()
+	blocks := (portRegionEnd - portRegionStart) / (portSpan + 1)
+	return reservePorts(t, func() (int, int) {
+		start := portRegionStart + mathrand.IntN(blocks)*(portSpan+1)
+		return start, start + portSpan
+	})
+}
+
+// freePort returns a single host port, for a listener the test starts
+// itself (Caddy, a stand-in for an app) or deliberately leaves closed.
+func freePort(t *testing.T) int {
+	t.Helper()
+	port, _ := reservePorts(t, func() (int, int) {
+		port := portRegionStart + mathrand.IntN(portRegionEnd-portRegionStart+1)
+		return port, port
+	})
+	return port
 }
 
 // portsFree reports whether every port of the range can be bound on the
@@ -196,20 +216,6 @@ func portsFree(start, end int) bool {
 		_ = l.Close()
 	}
 	return true
-}
-
-func freePort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = l.Close() }()
-	port := l.Addr().(*net.TCPAddr).Port
-	if port > 60000 {
-		port -= 5000
-	}
-	return port
 }
 
 // slug returns a unique app slug and registers removal of its Compose project.
