@@ -38,6 +38,12 @@ type copyHarness struct {
 	// loadErr; loads records what each load read.
 	loadErrs []error
 	loads    []string
+	// archiveLen, when set, makes the load hook leave without an error
+	// once it has read that many bytes, as a command does that knows where
+	// its input ends. The dump hook then returns only after the load hook
+	// has left, which closes loadLeft.
+	archiveLen *int
+	loadLeft   chan struct{}
 	// running lists the target services `ps` reports.
 	running []string
 	// onRun fails `docker compose run` (the post-load command).
@@ -111,8 +117,9 @@ func newCopyHarness(t *testing.T, mutate func(*Options)) *copyHarness {
 	c := &copyHarness{
 		harness: h, backups: backups,
 		source: h.reload("blog"), target: h.reload("blog-staging"),
-		dump:    "PGDMP binary dump\n",
-		running: []string{"db", "web", "worker"},
+		dump:     "PGDMP binary dump\n",
+		loadLeft: make(chan struct{}),
+		running:  []string{"db", "web", "worker"},
 	}
 	h.runner.Reset()
 	h.mu.Lock()
@@ -163,16 +170,39 @@ func (c *copyHarness) compose(ctx context.Context, sub string, cmd runner.Cmd) e
 		switch project {
 		case "koroku-blog":
 			c.mu.Lock()
-			dump, dumpErr := c.dump, c.dumpErr
+			dump, dumpErr, waits := c.dump, c.dumpErr, c.archiveLen != nil
 			c.mu.Unlock()
 			if _, err := io.WriteString(cmd.Stdout, dump); err != nil {
 				return err
 			}
 			io.WriteString(cmd.Stderr, "pg_dump: connecting with password s3cret-production-pw\n")
+			if waits {
+				select {
+				case <-c.loadLeft:
+					// Long enough for the copy to see the load hook's end
+					// first; the outcome is the same in either order.
+					time.Sleep(20 * time.Millisecond)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			return dumpErr
 		case "koroku-blog-staging":
 			if cmd.Stdin == nil {
 				return nil // the post-load command in the db service
+			}
+			c.mu.Lock()
+			archiveLen := c.archiveLen
+			c.mu.Unlock()
+			if archiveLen != nil {
+				buf := make([]byte, *archiveLen)
+				n, _ := io.ReadFull(cmd.Stdin, buf)
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.loaded = string(buf[:n])
+				c.loads = append(c.loads, c.loaded)
+				close(c.loadLeft)
+				return c.loadErr
 			}
 			data, eof := readInput(ctx, cmd.Stdin)
 			c.mu.Lock()
@@ -383,6 +413,50 @@ func TestFailedLoadFailsTheCopy(t *testing.T) {
 	started, _ := c.startCopy(store.CopySourceLive)
 	got := c.waitCopy(started.ID)
 	if got.Status != store.CopyFailed || !strings.Contains(got.Error, "the load command failed") {
+		t.Errorf("copy = %+v", got)
+	}
+}
+
+// pg_restore reading an archive knows where the dump ends: it leaves once
+// it has all of it, without waiting for the end of its input, and so
+// possibly before the dump command returns.
+func TestLoadHookMayLeaveBeforeTheDumpCommandReturns(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	n := len(c.dump)
+	c.archiveLen = &n
+	started, _ := c.startCopy(store.CopySourceLive)
+	got := c.waitCopy(started.ID)
+	if got.Status != store.CopySucceeded || got.Bytes != int64(n) || got.Error != "" {
+		t.Fatalf("copy = %+v\n%s", got, c.copyLog(got.ID))
+	}
+	if c.loaded != c.dump || c.loadSawEOF {
+		t.Errorf("load read %q (eof %v), the dump printed %q", c.loaded, c.loadSawEOF, c.dump)
+	}
+	if calls := c.composeCalls(); calls[len(calls)-1] != "koroku-blog-staging start web worker" {
+		t.Errorf("last call = %q", calls[len(calls)-1])
+	}
+}
+
+func TestLoadHookThatLeavesPartOfTheDumpUnreadFails(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	c.dump = strings.Repeat("COPY posts FROM stdin;\n", 20000) // more than a pipe buffer
+	n := 100
+	c.archiveLen = &n
+	started, _ := c.startCopy(store.CopySourceLive)
+	got := c.waitCopy(started.ID)
+	if got.Status != store.CopyFailed || got.Error != "the load command failed: it ended before it had read the whole dump" {
+		t.Errorf("copy = %+v", got)
+	}
+}
+
+func TestDumpThatFailsAfterTheLoadHookLeftFailsTheCopy(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	n := len(c.dump)
+	c.archiveLen = &n
+	c.dumpErr = &runner.ExitError{Cmd: "docker", Code: 1}
+	started, _ := c.startCopy(store.CopySourceLive)
+	got := c.waitCopy(started.ID)
+	if got.Status != store.CopyFailed || !strings.Contains(got.Error, "the dump command failed") {
 		t.Errorf("copy = %+v", got)
 	}
 }

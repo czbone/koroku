@@ -121,20 +121,25 @@ func TestCopyDatabaseIntoStaging(t *testing.T) {
 		t.Errorf("copy into production: %d", status)
 	}
 
-	var c dbCopy
-	if status := e.call(http.MethodPost, "/api/apps/"+staging+"/db-copies",
-		map[string]any{"source": prod, "confirm": staging}, &c); status != http.StatusAccepted {
-		t.Fatalf("start copy: %d", status)
+	copyIntoStaging := func() string {
+		t.Helper()
+		var c dbCopy
+		if status := e.call(http.MethodPost, "/api/apps/"+staging+"/db-copies",
+			map[string]any{"source": prod, "confirm": staging}, &c); status != http.StatusAccepted {
+			t.Fatalf("start copy: %d", status)
+		}
+		deadline := time.Now().Add(3 * time.Minute)
+		for c.Status == "running" && time.Now().Before(deadline) {
+			time.Sleep(300 * time.Millisecond)
+			e.call(http.MethodGet, fmt.Sprintf("/api/db-copies/%d", c.ID), nil, &c)
+		}
+		log := e.copyLog(c.ID)
+		if c.Status != "succeeded" || c.Bytes == 0 {
+			t.Fatalf("copy = %+v\n%s", c, log)
+		}
+		return log
 	}
-	deadline := time.Now().Add(3 * time.Minute)
-	for c.Status == "running" && time.Now().Before(deadline) {
-		time.Sleep(300 * time.Millisecond)
-		e.call(http.MethodGet, fmt.Sprintf("/api/db-copies/%d", c.ID), nil, &c)
-	}
-	log := e.copyLog(c.ID)
-	if c.Status != "succeeded" || c.Bytes == 0 {
-		t.Fatalf("copy = %+v\n%s", c, log)
-	}
+	log := copyIntoStaging()
 
 	if got := psql(t, staging, "SELECT id || ' ' || email FROM users ORDER BY id"); got != "1 user1@example.invalid\n2 user2@example.invalid" {
 		t.Errorf("staging rows = %q\n%s", got, log)
@@ -153,6 +158,18 @@ func TestCopyDatabaseIntoStaging(t *testing.T) {
 	}
 	if strings.Contains(log, "copy-test-password-1") {
 		t.Errorf("the log leaks a variable:\n%s", log)
+	}
+
+	// pg_restore leaves once it has read the archive, without waiting for
+	// the end of its input. A dump command that returns later than that
+	// (here: on purpose) must not fail the copy.
+	psql(t, prod, "INSERT INTO users VALUES (3, 'carol@example.com')")
+	patch(prod, map[string]any{
+		"dump_hook_command": `pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB" && sleep 3`,
+	})
+	log = copyIntoStaging()
+	if got := psql(t, staging, "SELECT count(*) FROM users WHERE email LIKE '%@example.invalid'"); got != "3" {
+		t.Errorf("staging rows after the second copy = %q\n%s", got, log)
 	}
 }
 

@@ -411,7 +411,12 @@ func (j *copyJob) startStopped(ctx context.Context) error {
 //   - the dump fails, prints nothing or exceeds the size limit: the load
 //     hook is killed while it still waits for input, so it never takes a
 //     truncated dump for a complete one;
-//   - the load hook ends first: the dump is stopped and the copy fails.
+//   - the load hook fails first: the dump is stopped and the copy fails;
+//   - the load hook ends first without an error: a command that knows where
+//     its input ends (pg_restore reading an archive) leaves as soon as it
+//     has the whole dump, which can be before the dump command returns.
+//     The read end is closed, and the copy succeeds only if the dump then
+//     ends without an error and without writing anything more.
 func (j *copyJob) pipe(ctx context.Context) (int64, error) {
 	e, dst := j.e, j.req.Target
 	pr, pw, err := os.Pipe()
@@ -426,7 +431,7 @@ func (j *copyJob) pipe(ctx context.Context) (int64, error) {
 	loadCtx, stopLoad := context.WithCancel(ctx)
 	defer stopLoad()
 
-	counter := &limitWriter{dst: pw, limit: e.opts.CopyMaxBytes, exceeded: stopDump}
+	counter := &limitWriter{dst: pw, limit: e.opts.CopyMaxBytes, stop: stopDump}
 	dumpOut := j.prefixed("dump")
 	dumpDone := make(chan error, 1)
 	go func() {
@@ -479,12 +484,24 @@ func (j *copyJob) pipe(ctx context.Context) (int64, error) {
 		_ = pw.Close()
 		loadErr = <-loadDone
 	case loadErr = <-loadDone:
-		// The load hook cannot have read the end of its input yet.
-		stopDump()
+		// The load hook did not read the end of its input: the write end
+		// is still open.
+		if loadErr != nil {
+			stopDump()
+		}
+		// With no read end left, what the dump still writes is refused.
 		_ = pr.Close()
 		dumpErr = <-dumpDone
-		if loadErr == nil {
-			loadErr = errors.New("it ended before the dump did")
+		switch {
+		case loadErr != nil:
+		case counter.over:
+			return counter.n, fmt.Errorf("the dump is larger than the limit of %s", formatBytes(e.opts.CopyMaxBytes))
+		case counter.refused:
+			loadErr = errors.New("it ended before it had read the whole dump")
+		case dumpErr != nil:
+			return counter.n, fmt.Errorf("the dump command failed: %w", dumpErr)
+		case counter.n == 0:
+			return 0, errors.New("the dump command printed nothing")
 		}
 	}
 	if loadErr != nil {
@@ -541,12 +558,17 @@ func (p prefixWriter) Write(b []byte) (int, error) {
 }
 
 // limitWriter counts what passes through and stops at the limit.
+// limitWriter passes the dump on to dst and counts it. It calls stop, which
+// ends the command that writes the dump, when the dump exceeds the limit
+// (over) or dst takes no more of it (refused): the command would otherwise
+// wait for its output to be read.
 type limitWriter struct {
-	dst      io.Writer
-	limit    int64
-	exceeded func()
-	n        int64
-	over     bool
+	dst     io.Writer
+	limit   int64
+	stop    func()
+	n       int64
+	over    bool
+	refused bool
 }
 
 var errCopyTooLarge = errors.New("the dump is larger than the limit")
@@ -554,11 +576,15 @@ var errCopyTooLarge = errors.New("the dump is larger than the limit")
 func (w *limitWriter) Write(p []byte) (int, error) {
 	if w.over || w.n+int64(len(p)) > w.limit {
 		w.over = true
-		w.exceeded()
+		w.stop()
 		return 0, errCopyTooLarge
 	}
 	n, err := w.dst.Write(p)
 	w.n += int64(n)
+	if err != nil {
+		w.refused = true
+		w.stop()
+	}
 	return n, err
 }
 
