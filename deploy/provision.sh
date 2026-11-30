@@ -27,8 +27,8 @@ readonly MIN_CADDY_VERSION=2.8.0
 # restic comes from the official release, pinned by checksum (the reason is in
 # docs/OPERATIONS.md). To move to another release, change both values; the
 # checksum is in the SHA256SUMS file of that release.
-readonly RESTIC_VERSION=0.19.1
-readonly RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
+readonly RESTIC_VERSION=0.20.0
+readonly RESTIC_SHA256=0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
 
 # Held with apt-mark, so that an OS upgrade never upgrades them: a Docker
 # upgrade across minor releases may restart every container, a Caddy upgrade
